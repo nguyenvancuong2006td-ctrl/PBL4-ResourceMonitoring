@@ -35,6 +35,13 @@ public class SystemConfigService {
     public static final int MAX_HEARTBEAT_INTERVAL_SECONDS = 600;
     public static final int MAX_HEARTBEAT_TIMEOUT_SECONDS = 3600;
 
+    // Heartbeat của mọi Agent đều đọc cấu hình, nên giữ bản sao trong RAM
+    // trong thời gian ngắn thay vì truy vấn DB ở từng heartbeat.
+    private static final long CACHE_TTL_MILLIS = 5_000L;
+
+    private volatile SystemConfigResponse cachedConfig;
+    private volatile long cachedAtMillis;
+
     private final SystemConfigRepository systemConfigRepository;
     private final AccountRepository accountRepository;
 
@@ -76,6 +83,29 @@ public class SystemConfigService {
                 .map(SystemConfig::getHeartbeatTimeoutSeconds)
                 .filter(value -> value != null && value >= MIN_SECONDS)
                 .orElse(DEFAULT_HEARTBEAT_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * Giống getConfig() nhưng dùng bản sao trong RAM tối đa 5 giây.
+     * Dùng cho heartbeat của Agent. Sau khi lưu cấu hình mới, Agent sẽ
+     * nhận giá trị mới trong vòng khoảng 5 giây cộng thêm một chu kỳ
+     * heartbeat.
+     */
+    public SystemConfigResponse getConfigCached() {
+
+        SystemConfigResponse cached = cachedConfig;
+        long now = System.currentTimeMillis();
+
+        if (cached != null && now - cachedAtMillis < CACHE_TTL_MILLIS) {
+            return cached;
+        }
+
+        SystemConfigResponse fresh = getConfig();
+
+        cachedConfig = fresh;
+        cachedAtMillis = now;
+
+        return fresh;
     }
 
     // ==========================================

@@ -1,13 +1,16 @@
 package pbl4.agent.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import pbl4.agent.config.AgentConfig;
+import pbl4.agent.monitoring.ProcessMonitorService;
 import pbl4.agent.model.RemoteCommandData;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -15,9 +18,15 @@ import java.util.concurrent.TimeUnit;
 
 public class RemoteCommandExecutor implements AutoCloseable {
 
-    private static final long TERMINATION_TIMEOUT_MS = 3000;
+    // Chờ tiến trình tự thoát sau SIGTERM (đủ để ứng dụng kịp lưu),
+    // quá thời gian này sẽ chuyển sang SIGKILL.
+    private static final long SIGTERM_GRACE_MS = 300;
 
-    private static final long CHECK_INTERVAL_MS = 100;
+    // Chờ sau SIGKILL / lệnh kill dự phòng.
+    private static final long SIGKILL_WAIT_MS = 2000;
+
+    // Chu kỳ kiểm tra tiến trình đã chết chưa (nhỏ để phản hồi nhanh).
+    private static final long CHECK_INTERVAL_MS = 20;
 
     private static final long POWER_COMMAND_TIMEOUT_SECONDS = 5;
 
@@ -29,6 +38,11 @@ public class RemoteCommandExecutor implements AutoCloseable {
             "/usr/sbin/shutdown";
 
     private final ScreenSharingService screenSharingService;
+
+    private final ProcessMonitorService processMonitorService =
+            new ProcessMonitorService();
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
      * Khởi tạo RemoteCommandExecutor.
@@ -70,6 +84,9 @@ public class RemoteCommandExecutor implements AutoCloseable {
 
             case "KILL_PROCESS":
                 return killProcess(command.getParameters());
+
+            case "LIST_PROCESSES":
+                return listProcesses();
 
             case "SHUTDOWN":
                 return shutdown();
@@ -122,7 +139,27 @@ public class RemoteCommandExecutor implements AutoCloseable {
     }
 
     /**
-     * Yêu cầu dừng tiến trình và xác minh kết quả.
+     * Lấy toàn bộ tiến trình hiện tại, trả về chuỗi JSON (mảng).
+     * RemoteCommandScheduler sẽ gửi chuỗi này lên Server qua endpoint
+     * riêng, không đưa vào cột result của lệnh.
+     */
+    private String listProcesses() throws Exception {
+
+        return objectMapper.writeValueAsString(
+                processMonitorService.collectProcessDetails()
+        );
+    }
+
+    /**
+     * Kết thúc tiến trình theo từng bước, dừng ngay khi tiến trình đã chết:
+     *
+     *  1. SIGTERM  - yêu cầu thoát nhẹ nhàng, chờ tối đa SIGTERM_GRACE_MS.
+     *  2. SIGKILL  - bắt buộc dừng (không thể bị chặn/bỏ qua).
+     *  3. kill -9 qua sudo -n - dự phòng cho tiến trình của người dùng khác.
+     *
+     * Trước đây chỉ gửi SIGTERM rồi chờ 3 giây: tiến trình nào bỏ qua
+     * SIGTERM (trình duyệt, IDE, dịch vụ...) sẽ báo thất bại, tiến trình
+     * nào tuân theo thì thành công -> lúc được lúc không.
      */
     private String killProcess(JsonNode parameters)
             throws InterruptedException {
@@ -146,9 +183,10 @@ public class RemoteCommandExecutor implements AutoCloseable {
 
         long pid = pidNode.longValue();
 
-        if (pid <= 0) {
+        // PID 1 (init/systemd) không bao giờ được phép dừng.
+        if (pid <= 1) {
             throw new IllegalArgumentException(
-                    "PID phải lớn hơn 0."
+                    "PID không hợp lệ hoặc là tiến trình hệ thống."
             );
         }
 
@@ -163,62 +201,182 @@ public class RemoteCommandExecutor implements AutoCloseable {
         Optional<ProcessHandle> processOptional =
                 ProcessHandle.of(pid);
 
-        if (processOptional.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "Không tìm thấy tiến trình PID " + pid
-            );
+        // Tiến trình đã tự thoát trước khi Agent nhận lệnh (danh sách trên
+        // giao diện là ảnh chụp cũ vài giây). Mục tiêu "tiến trình không
+        // còn chạy" đã đạt nên báo thành công, không báo lỗi.
+        if (processOptional.isEmpty()
+                || isDead(processOptional.get(), pid)) {
+
+            return "Tiến trình PID " + pid
+                    + " không còn hoạt động (đã thoát trước khi nhận lệnh).";
         }
 
         ProcessHandle process = processOptional.get();
 
-        if (!process.isAlive()) {
-            throw new IllegalArgumentException(
-                    "Tiến trình PID " + pid
-                            + " không còn hoạt động."
-            );
-        }
-
-        final boolean accepted;
+        // ---- Bước 1: SIGTERM ----
+        boolean termAccepted;
 
         try {
-            accepted = process.destroy();
+            termAccepted = process.destroy();
 
         } catch (SecurityException e) {
-            throw new IllegalStateException(
-                    "Agent không có quyền dừng tiến trình PID "
-                            + pid,
-                    e
-            );
+            termAccepted = false;
         }
 
-        if (!accepted && process.isAlive()) {
-            throw new IllegalStateException(
-                    "Không thể gửi yêu cầu dừng tiến trình PID "
-                            + pid
-            );
+        if (termAccepted
+                && waitUntilDead(process, pid, SIGTERM_GRACE_MS)) {
+
+            return "Đã dừng tiến trình PID " + pid + " (SIGTERM).";
         }
 
-        long deadline = System.nanoTime()
-                + Duration.ofMillis(
-                        TERMINATION_TIMEOUT_MS
-                ).toNanos();
+        // ---- Bước 2: SIGKILL ----
+        boolean killAccepted;
 
-        while (process.isAlive()
-                && System.nanoTime() < deadline) {
+        try {
+            killAccepted = process.destroyForcibly();
 
-            Thread.sleep(CHECK_INTERVAL_MS);
+        } catch (SecurityException e) {
+            killAccepted = false;
         }
 
-        if (!process.isAlive()) {
+        // Nếu hệ điều hành từ chối tín hiệu (EPERM - tiến trình của người
+        // dùng khác) thì chờ cũng vô ích, chuyển ngay sang bước 3.
+        if (killAccepted
+                && waitUntilDead(process, pid, SIGKILL_WAIT_MS)) {
+
+            return "Đã dừng tiến trình PID " + pid + " (SIGKILL).";
+        }
+
+        // ---- Bước 3: kill -9 dự phòng (thường cần sudo) ----
+        if (isDead(process, pid)) {
+            return "Đã dừng tiến trình PID " + pid + ".";
+        }
+
+        runExternalKill(
+                List.of("/bin/kill", "-KILL", String.valueOf(pid))
+        );
+
+        if (waitUntilDead(process, pid, 800)) {
+            return "Đã dừng tiến trình PID " + pid + " (kill -9).";
+        }
+
+        runExternalKill(
+                List.of(
+                        "sudo", "-n", "/bin/kill",
+                        "-KILL", String.valueOf(pid)
+                )
+        );
+
+        if (waitUntilDead(process, pid, 1500)) {
             return "Đã dừng tiến trình PID " + pid
-                    + " và xác minh tiến trình không còn hoạt động.";
+                    + " (kill -9 với quyền sudo).";
         }
 
         throw new IllegalStateException(
-                "Đã gửi yêu cầu dừng tiến trình PID " + pid
-                        + " nhưng tiến trình vẫn hoạt động sau "
-                        + TERMINATION_TIMEOUT_MS + " ms."
+                "Không thể dừng tiến trình PID " + pid
+                        + ". Agent không đủ quyền (tiến trình của "
+                        + "người dùng khác/root) hoặc tiến trình đang "
+                        + "kẹt ở trạng thái không thể ngắt (D). "
+                        + "Hãy chạy Agent bằng tài khoản phù hợp hoặc "
+                        + "cấp quyền sudo -n cho /bin/kill."
         );
+    }
+
+    /**
+     * Chờ tối đa timeoutMs cho tới khi tiến trình chết.
+     * Thoát ngay khi phát hiện tiến trình đã chết.
+     */
+    private boolean waitUntilDead(
+            ProcessHandle process,
+            long pid,
+            long timeoutMs) throws InterruptedException {
+
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+
+        while (true) {
+
+            if (isDead(process, pid)) {
+                return true;
+            }
+
+            if (System.nanoTime() >= deadline) {
+                return false;
+            }
+
+            Thread.sleep(CHECK_INTERVAL_MS);
+        }
+    }
+
+    /**
+     * Tiến trình coi là đã chết khi không còn sống HOẶC đang ở trạng thái
+     * zombie. Zombie là tiến trình đã bị kill nhưng tiến trình cha chưa
+     * thu dọn: ProcessHandle.isAlive() vẫn trả true nên trước đây bị
+     * báo "vẫn hoạt động" dù đã kill thành công.
+     */
+    private boolean isDead(ProcessHandle process, long pid) {
+
+        if (!process.isAlive()) {
+            return true;
+        }
+
+        return isZombie(pid);
+    }
+
+    private boolean isZombie(long pid) {
+
+        try {
+            String stat = Files.readString(
+                    Path.of("/proc/" + pid + "/stat"),
+                    StandardCharsets.UTF_8
+            );
+
+            // Định dạng: "pid (tên) S ..." - tên có thể chứa khoảng trắng
+            // hoặc dấu ngoặc nên lấy dấu ")" CUỐI CÙNG.
+            int index = stat.lastIndexOf(')');
+
+            if (index < 0 || index + 2 >= stat.length()) {
+                return false;
+            }
+
+            char state = stat.charAt(index + 2);
+
+            return state == 'Z' || state == 'X';
+
+        } catch (IOException | RuntimeException e) {
+            // /proc/<pid> không đọc được: để isAlive() quyết định.
+            return false;
+        }
+    }
+
+    /**
+     * Chạy lệnh kill bên ngoài, không ném lỗi: kết quả cuối cùng
+     * được xác minh bằng waitUntilDead().
+     */
+    private void runExternalKill(List<String> command)
+            throws InterruptedException {
+
+        Process external = null;
+
+        try {
+            external = new ProcessBuilder(command)
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+
+            if (!external.waitFor(2, TimeUnit.SECONDS)) {
+                external.destroyForcibly();
+            }
+
+        } catch (IOException e) {
+            // Không có lệnh kill/sudo: bỏ qua, bước sau sẽ báo lỗi.
+
+        } catch (InterruptedException e) {
+            if (external != null) {
+                external.destroyForcibly();
+            }
+
+            throw e;
+        }
     }
 
     /**

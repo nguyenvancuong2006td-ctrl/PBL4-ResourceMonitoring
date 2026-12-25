@@ -102,12 +102,25 @@ public interface RemoteCommandRepository
             FROM RemoteCommand rc
             WHERE (:clientId IS NULL OR rc.client.clientId = :clientId)
               AND (:status IS NULL OR rc.status = :status)
-              AND (:commandType IS NULL OR rc.commandType = :commandType)
+              AND (
+                    (:commandType IS NULL
+                        AND rc.commandType <> com.pbl4.server.enums.CommandType.LIST_PROCESSES)
+                    OR rc.commandType = :commandType
+              )
             """)
     Page<RemoteCommand> search(
             @Param("clientId") String clientId,
             @Param("status") CommandStatus status,
             @Param("commandType") CommandType commandType,
             Pageable pageable
+    );
+
+    /**
+     * Xóa các lệnh LIST_PROCESSES cũ (lệnh nền của giao diện, không có
+     * giá trị lịch sử). Phải gọi trong transaction.
+     */
+    long deleteByCommandTypeAndCreatedAtBefore(
+            CommandType commandType,
+            LocalDateTime cutoff
     );
 }

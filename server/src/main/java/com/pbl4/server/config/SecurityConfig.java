@@ -236,6 +236,15 @@ public class SecurityConfig {
                         ).permitAll()
 
                         // ------------------------------------------
+                        // 11b. AGENT GỬI DANH SÁCH TIẾN TRÌNH (LIST_PROCESSES)
+                        // ------------------------------------------
+
+                        .requestMatchers(
+                                HttpMethod.POST,
+                                "/api/remote/commands/agent/*/*/processes"
+                        ).permitAll()
+
+                        // ------------------------------------------
                         // 12. WEBSOCKET
                         // ------------------------------------------
 

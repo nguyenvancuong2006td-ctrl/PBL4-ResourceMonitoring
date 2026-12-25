@@ -1,10 +1,8 @@
-
 package com.pbl4.server.service;
 
 import com.pbl4.server.dto.request.DiskDataRequest;
 import com.pbl4.server.dto.request.MonitoringDataRequest;
 import com.pbl4.server.dto.request.NetworkDataRequest;
-import com.pbl4.server.dto.request.ProcessDataRequest;
 
 import com.pbl4.server.model.Client;
 import com.pbl4.server.model.DiskInfo;
@@ -187,21 +185,11 @@ public class MonitoringDataService {
             }
         }
 
-        // 6. Lưu Process Info.
-        if (request.getProcessData() != null) {
-
-            for (ProcessDataRequest processData
-                    : request.getProcessData()) {
-
-                processInfoService.saveProcess(
-                        snapshot,
-                        (long) processData.getProcessId(),
-                        processData.getProcessName(),
-                        processData.getCpuUsage(),
-                        (double) processData.getMemoryUsage()
-                );
-            }
-        }
+        // 6. Lưu Process Info (một lệnh batch cho cả danh sách).
+        processInfoService.saveAll(
+                snapshot.getSnapshotId(),
+                request.getProcessData()
+        );
 
         // Chỉ trả về khi tất cả thao tác lưu đã hoàn thành.
         return snapshot;

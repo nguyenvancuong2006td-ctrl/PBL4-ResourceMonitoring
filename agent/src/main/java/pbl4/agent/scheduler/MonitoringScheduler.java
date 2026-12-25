@@ -6,9 +6,18 @@ import pbl4.agent.model.MonitoringData;
 import pbl4.agent.monitoring.MonitoringService;
 
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Thu thập và gửi dữ liệu giám sát lên Server.
+ *
+ * Chu kỳ lấy từ ServerClient (cấu hình "Chu kỳ thu thập dữ liệu" trên
+ * Server, Agent nhận qua heartbeat). Mỗi lần chạy xong tự đặt lịch cho lần
+ * kế tiếp, nên đổi cấu hình có hiệu lực từ lần kế tiếp mà không cần
+ * khởi động lại Agent.
+ */
 public class MonitoringScheduler {
 
     private final MonitoringService monitoringService;
@@ -17,6 +26,8 @@ public class MonitoringScheduler {
 
     private final ScheduledExecutorService scheduler =
             Executors.newSingleThreadScheduledExecutor();
+
+    private volatile boolean running = false;
 
     public MonitoringScheduler(
             MonitoringService monitoringService,
@@ -30,19 +41,42 @@ public class MonitoringScheduler {
 
     public void start() {
 
-        scheduler.scheduleAtFixedRate(
-                this::collectAndSend,
-                0,
-                10,
-                TimeUnit.SECONDS
-        );
+        running = true;
+
+        scheduleNext(0);
 
         System.out.println(
-                "Monitoring Scheduler started - interval: 10 seconds"
+                "Monitoring Scheduler started - interval: "
+                        + serverClient.getCollectionIntervalSeconds()
+                        + " seconds (đổi theo cấu hình của Server)"
         );
     }
 
+    private void scheduleNext(long delayMillis) {
+
+        if (!running) {
+            return;
+        }
+
+        try {
+            scheduler.schedule(
+                    this::collectAndSend,
+                    delayMillis,
+                    TimeUnit.MILLISECONDS
+            );
+        } catch (RejectedExecutionException e) {
+            // Scheduler đã dừng, không đặt lịch nữa.
+        }
+    }
+
     private void collectAndSend() {
+
+        // Tác vụ đã đặt lịch trước khi stop() thì bỏ qua.
+        if (!running) {
+            return;
+        }
+
+        long startedAt = System.nanoTime();
 
         try {
 
@@ -80,10 +114,25 @@ public class MonitoringScheduler {
                     "Monitoring error: "
                             + e.getMessage()
             );
+
+        } finally {
+
+            // Trừ thời gian thu thập và gửi để chu kỳ giữ đúng như cấu hình.
+            long elapsedMillis =
+                    (System.nanoTime() - startedAt) / 1_000_000L;
+
+            long intervalMillis =
+                    serverClient.getCollectionIntervalSeconds() * 1000L;
+
+            scheduleNext(
+                    Math.max(0L, intervalMillis - elapsedMillis)
+            );
         }
     }
 
     public void stop() {
+
+        running = false;
 
         scheduler.shutdown();
 

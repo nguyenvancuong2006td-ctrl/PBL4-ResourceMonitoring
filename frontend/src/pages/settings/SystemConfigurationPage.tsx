@@ -387,8 +387,9 @@ export default function SystemConfigurationPage() {
 
           <p className={infoDescription}>
             Heartbeat Timeout được Server áp dụng ngay ở lần kiểm tra Agent kế tiếp (mỗi 5 giây).
-            Chu kỳ thu thập dữ liệu và Chu kỳ Heartbeat được lưu trên Server, nhưng hiện
-            Server chưa có API để Agent lấy hai giá trị này, nên Agent chưa tự đổi theo.
+            Chu kỳ thu thập dữ liệu và Chu kỳ Heartbeat được Agent nhận qua heartbeat và tự
+            đổi theo, thường trong vòng vài chục giây sau khi lưu (tối đa bằng chu kỳ cũ cộng
+            thêm khoảng 5 giây).
           </p>
         </div>
       </div>

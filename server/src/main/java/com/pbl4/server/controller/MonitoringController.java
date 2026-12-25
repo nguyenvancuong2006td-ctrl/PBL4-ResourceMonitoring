@@ -1,4 +1,3 @@
-
 package com.pbl4.server.controller;
 
 import com.pbl4.server.dto.request.DiskDataRequest;
@@ -25,6 +24,8 @@ import com.pbl4.server.service.MonitoringDataService;
 import com.pbl4.server.service.MonitoringHistoryService;
 import com.pbl4.server.service.MonitoringSnapshotService;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
@@ -43,6 +44,9 @@ import java.util.Set;
 @RestController
 @RequestMapping("/api/monitoring")
 public class MonitoringController {
+
+    private static final Logger logger =
+            LoggerFactory.getLogger(MonitoringController.class);
 
     private final AgentCredentialService agentCredentialService;
     private final ClientAgentRepository clientAgentRepository;
@@ -432,63 +436,16 @@ public class MonitoringController {
             e.printStackTrace();
         }
 
-        // 13. In log giám sát.
-        System.out.println();
-        System.out.println("========== MONITORING DATA RECEIVED ==========");
-        System.out.println("Agent ID      : " + agentId);
-        System.out.println("Client ID     : " + clientId);
-        System.out.println("Collected At  : " + collectedAt);
-        System.out.println("Received At   : " + snapshot.getReceivedAt());
-
-        System.out.printf(
-                "CPU Usage     : %.2f%%%n",
-                request.getCpuUsage()
+        // 13. Ghi log mức DEBUG (mặc định không in ra, tránh tốn I/O
+        //     khi nhiều Agent gửi dữ liệu cùng lúc).
+        logger.debug(
+                "Monitoring data received: agent={}, client={}, "
+                        + "snapshot={}, collectedAt={}",
+                agentId,
+                clientId,
+                snapshot.getSnapshotId(),
+                collectedAt
         );
-
-        System.out.printf(
-                "CPU Load 1m   : %.2f%n",
-                request.getLoadAverage1m()
-        );
-
-        System.out.printf(
-                "Memory Usage  : %.2f%%%n",
-                request.getMemoryUsage()
-        );
-
-        System.out.println(
-                "Total Memory  : " + request.getTotalMemory() + " bytes"
-        );
-
-        System.out.println(
-                "Used Memory   : " + request.getUsedMemory() + " bytes"
-        );
-
-        System.out.println(
-                "Available Mem : " + request.getAvailableMemory() + " bytes"
-        );
-
-        System.out.printf(
-                "Disk Usage    : %.2f%%%n",
-                request.getDiskUsage()
-        );
-
-        System.out.println(
-                "Total Disk    : " + request.getTotalDisk() + " bytes"
-        );
-
-        System.out.println(
-                "Used Disk     : " + request.getUsedDisk() + " bytes"
-        );
-
-        System.out.println(
-                "Available Disk: " + request.getAvailableDisk() + " bytes"
-        );
-
-        System.out.println(
-                "Snapshot ID   : " + snapshot.getSnapshotId()
-        );
-
-        System.out.println("==============================================");
 
         return ResponseEntity.ok(
                 "Monitoring data received and saved successfully"

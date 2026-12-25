@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 
@@ -11,10 +12,13 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock3,
   Command,
   Cpu,
   History,
+  Layers,
   Loader2,
   Monitor,
   Moon,
@@ -39,11 +43,15 @@ import {
   getClients,
   getLatestMetrics,
   getRemoteCommands,
+  getRemoteCommand,
   createRemoteCommand,
+  requestProcessList,
+  getProcessList,
   toDate,
 } from '../../lib/api';
 
 import type {
+  LiveProcess,
   ClientInfo,
   LatestMetrics,
   ProcessMetric,
@@ -66,6 +74,29 @@ type CommandAction = {
 
 type ProcessSortField = 'cpuUsage' | 'memoryUsage' | 'name';
 
+// Một nhóm tiến trình cùng tên (ví dụ 30 tiến trình chrome).
+type ProcessGroup = {
+  key: string;
+  name: string;
+  members: ProcessRow[];
+  cpuUsage: number;
+  memoryUsage: number;
+};
+
+// Kết quả kết thúc của từng tiến trình trong hộp thoại xác nhận.
+type KillStatus = 'sending' | 'waiting' | 'ok' | 'fail';
+
+type KillItem = {
+  pid: number;
+  name: string;
+  status: KillStatus;
+  message: string;
+};
+
+type KillPhase = 'closed' | 'confirm' | 'running' | 'done';
+
+const MAX_KILL_BATCH = 100;
+
 const COMMAND_ACTIONS: CommandAction[] = [
   {
     type: 'RESTART',
@@ -84,7 +115,7 @@ const COMMAND_ACTIONS: CommandAction[] = [
   {
     type: 'KILL_PROCESS',
     title: 'Kết thúc tiến trình',
-    description: 'Chọn một tiến trình đang chạy từ danh sách của Client.',
+    description: 'Tích chọn một hoặc nhiều tiến trình ở bảng bên dưới rồi xác nhận.',
     icon: Trash2,
     danger: true,
   },
@@ -141,6 +172,109 @@ function commandLabel(type: RemoteCommandType | string): string {
     default:
       return type;
   }
+}
+
+// Tiến trình hiển thị: ProcessMetric + thông tin chi tiết (có khi lấy trực tiếp).
+type ProcessRow = ProcessMetric & {
+  parentPid?: number;
+  user?: string | null;
+  commandLine?: string;
+  threads?: number;
+  startTime?: number;
+};
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function formatBytes(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return '—';
+
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let size = value;
+  let unit = 0;
+
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+
+  return `${size >= 100 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
+}
+
+/**
+ * Nhận diện vai trò của tiến trình trình duyệt từ dòng lệnh, giúp phân
+ * biệt các tiến trình cùng tên (ví dụ chrome) trước khi chọn kết thúc.
+ * Trả về chuỗi rỗng nếu không nhận diện được.
+ */
+function describeProcess(process: ProcessRow): string {
+  const cmd = process.commandLine || '';
+  const name = (process.name || '').toLowerCase();
+
+  if (cmd.includes('--type=renderer')) {
+    return cmd.includes('--extension-process')
+      ? 'Tiện ích mở rộng'
+      : 'Tab / iframe (renderer)';
+  }
+  if (cmd.includes('--type=gpu-process')) return 'GPU';
+  if (cmd.includes('--type=utility')) return 'Dịch vụ phụ (utility)';
+  if (cmd.includes('--type=zygote')) return 'Zygote (khởi tạo tiến trình)';
+  if (cmd.includes('--type=')) return 'Tiến trình phụ của trình duyệt';
+
+  if (cmd.includes('-contentproc')) {
+    if (/\stab\s*$/.test(cmd)) return 'Tab (Firefox)';
+    if (/\sgpu\s*$/.test(cmd)) return 'GPU (Firefox)';
+    return 'Tiến trình phụ (Firefox)';
+  }
+
+  if (/(chrome|chromium|brave|msedge|vivaldi|opera)/.test(name)) {
+    return 'Tiến trình chính (đóng = tắt cả trình duyệt)';
+  }
+  if (name.includes('firefox')) {
+    return 'Tiến trình chính (đóng = tắt cả trình duyệt)';
+  }
+
+  return '';
+}
+
+// Lấy danh sách tiến trình TRỰC TIẾP từ Agent: gửi lệnh LIST_PROCESSES,
+// chờ COMPLETED (kiểm tra mỗi 0,3 giây) rồi đọc dữ liệu.
+async function fetchLiveProcesses(
+  clientId: string
+): Promise<ProcessRow[]> {
+  const created = await requestProcessList(clientId);
+  const deadline = Date.now() + 15000;
+
+  while (Date.now() < deadline) {
+    await sleep(300);
+
+    const command = await getRemoteCommand(created.commandId);
+
+    if (command.status === 'COMPLETED') {
+      const list: LiveProcess[] = await getProcessList(created.commandId);
+
+      return list.map((item) => ({
+        pid: item.pid,
+        name: item.name,
+        cpuUsage: item.cpuUsage,
+        memoryUsage: item.memoryUsage,
+        status: item.state,
+        parentPid: item.parentPid,
+        user: item.user,
+        commandLine: item.commandLine,
+        threads: item.threads,
+        startTime: item.startTime,
+      }));
+    }
+
+    if (command.status === 'FAILED' || command.status === 'TIMEOUT') {
+      throw new Error(
+        command.errorMessage || 'Agent không trả được danh sách tiến trình.'
+      );
+    }
+  }
+
+  throw new Error('Hết thời gian chờ Agent trả danh sách tiến trình.');
 }
 
 function formatDate(
@@ -221,7 +355,15 @@ export default function RemoteCommandsPage() {
   const [clients, setClients] = useState<ClientInfo[]>([]);
   const [commands, setCommands] = useState<RemoteCommandInfo[]>([]);
 
-  const [processes, setProcesses] = useState<ProcessMetric[]>([]);
+  const [processes, setProcesses] = useState<ProcessRow[]>([]);
+
+  // Chống gọi chồng lệnh LIST_PROCESSES và bỏ kết quả của Client cũ.
+  const processFetchingRef = useRef(false);
+  const selectedClientIdRef = useRef('');
+
+  // PID vừa kết thúc thành công: ẩn khỏi danh sách một lúc, phòng khi
+  // một lần làm mới đang chạy dở trả về dữ liệu chụp trước lúc kill.
+  const recentlyKilledRef = useRef<Map<number, number>>(new Map());
   const [processCollectedAt, setProcessCollectedAt] =
     useState<string | number[] | null>(null);
 
@@ -234,8 +376,17 @@ export default function RemoteCommandsPage() {
   const [selectedCommand, setSelectedCommand] =
     useState<CommandAction | null>(null);
 
-  const [selectedProcessPid, setSelectedProcessPid] =
-    useState<number | null>(null);
+  // Danh sách PID được tích chọn (chọn được nhiều tiến trình).
+  const [selectedPids, setSelectedPids] = useState<number[]>([]);
+
+  // Nhóm tiến trình đang mở rộng + chế độ gom nhóm theo tên.
+  const [groupByName, setGroupByName] = useState(true);
+  const [expandedGroups, setExpandedGroups] = useState<string[]>([]);
+
+  // Hộp thoại xác nhận / theo dõi kết thúc tiến trình.
+  const [killPhase, setKillPhase] = useState<KillPhase>('closed');
+  const [killItems, setKillItems] = useState<KillItem[]>([]);
+  const processSectionRef = useRef<HTMLElement | null>(null);
 
   const [selectedDetail, setSelectedDetail] =
     useState<RemoteCommandInfo | null>(null);
@@ -324,11 +475,9 @@ export default function RemoteCommandsPage() {
     [clients, selectedClientId]
   );
 
-  const selectedProcess = useMemo(
-    () => processes.find(
-      (process) => process.pid === selectedProcessPid
-    ) ?? null,
-    [processes, selectedProcessPid]
+  const selectedSet = useMemo(
+    () => new Set(selectedPids),
+    [selectedPids]
   );
 
   const onlineClients = useMemo(
@@ -345,7 +494,9 @@ export default function RemoteCommandsPage() {
       const matchesSearch =
         !keyword ||
         process.name?.toLowerCase().includes(keyword) ||
-        String(process.pid).includes(keyword);
+        String(process.pid).includes(keyword) ||
+        process.user?.toLowerCase().includes(keyword) ||
+        process.commandLine?.toLowerCase().includes(keyword);
 
       return matchesSearch;
     });
@@ -359,12 +510,55 @@ export default function RemoteCommandsPage() {
     });
   }, [processes, processSearch, processSort]);
 
-  const displayedProcesses = useMemo(
+  // Gom các tiến trình cùng tên thành nhóm; nhóm xếp theo tổng CPU/RAM.
+  const processGroups = useMemo<ProcessGroup[]>(() => {
+    const map = new Map<string, ProcessGroup>();
+
+    for (const process of filteredProcesses) {
+      const name = process.name || 'Unknown process';
+      const key = groupByName ? name : `pid-${process.pid}`;
+
+      let group = map.get(key);
+
+      if (!group) {
+        group = {
+          key,
+          name,
+          members: [],
+          cpuUsage: 0,
+          memoryUsage: 0,
+        };
+        map.set(key, group);
+      }
+
+      group.members.push(process);
+      group.cpuUsage += process.cpuUsage ?? 0;
+      group.memoryUsage += process.memoryUsage ?? 0;
+    }
+
+    return [...map.values()].sort((a, b) => {
+      if (processSort === 'name') {
+        return a.name.localeCompare(b.name);
+      }
+
+      return (b[processSort] ?? 0) - (a[processSort] ?? 0);
+    });
+  }, [filteredProcesses, groupByName, processSort]);
+
+  const displayedGroups = useMemo(
     () => showAllProcesses
-      ? filteredProcesses
-      : filteredProcesses.slice(0, 100),
-    [filteredProcesses, showAllProcesses]
+      ? processGroups
+      : processGroups.slice(0, 100),
+    [processGroups, showAllProcesses]
   );
+
+  const allFilteredSelected =
+    filteredProcesses.length > 0 &&
+    filteredProcesses.every((process) => selectedSet.has(process.pid));
+
+  const someFilteredSelected =
+    !allFilteredSelected &&
+    filteredProcesses.some((process) => selectedSet.has(process.pid));
 
   const filteredCommands = useMemo(() => {
     return commands.filter((command) => {
@@ -453,10 +647,15 @@ export default function RemoteCommandsPage() {
   const loadProcesses = useCallback(async (manual = false) => {
     if (!selectedClientId) {
       setProcesses([]);
-      setSelectedProcessPid(null);
+      setSelectedPids([]);
       setProcessCollectedAt(null);
       return;
     }
+
+    if (processFetchingRef.current) return;
+    processFetchingRef.current = true;
+
+    const requestedClientId = selectedClientId;
 
     if (manual) {
       setProcessRefreshing(true);
@@ -465,29 +664,57 @@ export default function RemoteCommandsPage() {
     }
 
     try {
-      const metrics: LatestMetrics | null =
-        await getLatestMetrics(selectedClientId);
+      let latestProcesses: ProcessRow[];
+      let collectedAt: string | number[] | null;
+      let notice = '';
 
-      const latestProcesses = metrics?.processes ?? [];
+      try {
+        latestProcesses = await fetchLiveProcesses(requestedClientId);
+        collectedAt = new Date().toISOString();
+      } catch (liveError) {
+        // Agent cũ chưa hỗ trợ LIST_PROCESSES hoặc lỗi tạm thời:
+        // dùng ảnh chụp giám sát gần nhất (chỉ gồm các tiến trình nặng nhất).
+        const metrics: LatestMetrics | null =
+          await getLatestMetrics(requestedClientId);
 
-      setProcesses(latestProcesses);
-      setProcessCollectedAt(metrics?.collectedAt ?? null);
-      setProcessError('');
+        latestProcesses = metrics?.processes ?? [];
+        collectedAt = metrics?.collectedAt ?? null;
 
-      // Nếu tiến trình đã biến mất khỏi snapshot mới,
-      // bỏ chọn để tránh gửi lệnh đến PID không còn tồn tại.
-      setSelectedProcessPid((currentPid) => {
-        if (currentPid == null) return null;
+        notice =
+          'Không lấy được danh sách trực tiếp (' +
+          (liveError instanceof Error ? liveError.message : 'lỗi không rõ') +
+          '). Đang hiển thị ảnh chụp giám sát gần nhất, chỉ gồm các tiến trình dùng nhiều tài nguyên nhất.';
+      }
 
-        const stillExists = latestProcesses.some(
-          (process) => process.pid === currentPid
-        );
+      // Người dùng đã đổi sang máy khác trong lúc chờ: bỏ kết quả này.
+      if (selectedClientIdRef.current !== requestedClientId) return;
 
-        return stillExists ? currentPid : null;
+      const now = Date.now();
+
+      for (const [pid, at] of recentlyKilledRef.current) {
+        if (now - at > 10000) recentlyKilledRef.current.delete(pid);
+      }
+
+      const visibleProcesses = latestProcesses.filter(
+        (process) => !recentlyKilledRef.current.has(process.pid)
+      );
+
+      setProcesses(visibleProcesses);
+      setProcessCollectedAt(collectedAt);
+      setProcessError(notice);
+
+      // Giữ lại các tiến trình đang được chọn nếu còn tồn tại; PID đã
+      // biến mất khỏi danh sách mới thì bỏ chọn để không gửi nhầm lệnh.
+      const alive = new Set(visibleProcesses.map((process) => process.pid));
+
+      setSelectedPids((current) => {
+        const next = current.filter((pid) => alive.has(pid));
+
+        return next.length === current.length ? current : next;
       });
     } catch (err) {
       setProcesses([]);
-      setSelectedProcessPid(null);
+      setSelectedPids([]);
 
       setProcessError(
         err instanceof Error
@@ -495,6 +722,7 @@ export default function RemoteCommandsPage() {
           : 'Không thể tải danh sách tiến trình.'
       );
     } finally {
+      processFetchingRef.current = false;
       setProcessLoading(false);
       setProcessRefreshing(false);
     }
@@ -536,9 +764,13 @@ export default function RemoteCommandsPage() {
   // --------------------------------------------------
 
   useEffect(() => {
+    selectedClientIdRef.current = selectedClientId;
+  }, [selectedClientId]);
+
+  useEffect(() => {
     if (!selectedClientId) {
       setProcesses([]);
-      setSelectedProcessPid(null);
+      setSelectedPids([]);
       setProcessCollectedAt(null);
       setProcessError('');
       return;
@@ -552,7 +784,7 @@ export default function RemoteCommandsPage() {
       if (!document.hidden) {
         void loadProcesses();
       }
-    }, 5000);
+    }, 10000);
 
     return () => window.clearInterval(timer);
   }, [selectedClientId, loadProcesses]);
@@ -560,6 +792,55 @@ export default function RemoteCommandsPage() {
   // --------------------------------------------------
   // COMMAND EXECUTION
   // --------------------------------------------------
+
+  // Theo dõi lệnh vừa gửi mỗi 0,4 giây để hiện kết quả ngay,
+  // không phải chờ chu kỳ làm mới 5 giây của danh sách.
+  const watchCommand = async (
+    commandId: number,
+    killedPid: number | null
+  ) => {
+    const deadline = Date.now() + 30000;
+
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+
+      try {
+        const command = await getRemoteCommand(commandId);
+
+        if (command.status === 'COMPLETED') {
+          setError('');
+          setSuccess(
+            command.result || `Lệnh #${commandId} đã thực hiện thành công.`
+          );
+
+          // Gỡ tiến trình khỏi danh sách ngay, không chờ Agent gửi
+          // lại ảnh chụp tiến trình mới.
+          if (killedPid !== null) {
+            recentlyKilledRef.current.set(killedPid, Date.now());
+
+            setProcesses((current) =>
+              current.filter((process) => process.pid !== killedPid)
+            );
+          }
+
+          void loadCommands();
+          return;
+        }
+
+        if (command.status === 'FAILED' || command.status === 'TIMEOUT') {
+          setSuccess('');
+          setError(
+            command.errorMessage || `Lệnh #${commandId} thất bại.`
+          );
+
+          void loadCommands();
+          return;
+        }
+      } catch {
+        // Lỗi mạng thoáng qua: thử lại ở vòng sau.
+      }
+    }
+  };
 
   const executeCommand = async () => {
     if (!selectedClientId || !selectedCommand) {
@@ -572,32 +853,6 @@ export default function RemoteCommandsPage() {
       return;
     }
 
-    let parameters: { pid: number } | undefined;
-
-    if (selectedCommand.type === 'KILL_PROCESS') {
-      if (!selectedProcess) {
-        setError('Vui lòng chọn một tiến trình trong danh sách.');
-        return;
-      }
-
-      // Kiểm tra tiến trình vẫn tồn tại trong snapshot hiện tại.
-      const processExists = processes.some(
-        (process) => process.pid === selectedProcess.pid
-      );
-
-      if (!processExists) {
-        setError(
-          'Tiến trình không còn trong danh sách. Vui lòng tải lại danh sách.'
-        );
-        setSelectedProcessPid(null);
-        return;
-      }
-
-      parameters = {
-        pid: selectedProcess.pid,
-      };
-    }
-
     setSending(true);
     setError('');
     setSuccess('');
@@ -605,23 +860,18 @@ export default function RemoteCommandsPage() {
     try {
       const response = await createRemoteCommand(
         selectedClientId,
-        selectedCommand.type,
-        parameters
+        selectedCommand.type
       );
 
       setSuccess(
         `Đã tạo lệnh #${response.commandId}. Đang chờ Agent xử lý.`
       );
 
-      setSelectedCommand(null);
-      setSelectedProcessPid(null);
+      void watchCommand(response.commandId, null);
 
-      await Promise.all([
-        loadCommands(),
-        selectedCommand.type === 'KILL_PROCESS'
-          ? loadProcesses(true)
-          : Promise.resolve(),
-      ]);
+      setSelectedCommand(null);
+
+      await loadCommands();
     } catch (err) {
       setError(
         err instanceof Error
@@ -631,6 +881,469 @@ export default function RemoteCommandsPage() {
     } finally {
       setSending(false);
     }
+  };
+
+
+  // --------------------------------------------------
+  // KẾT THÚC NHIỀU TIẾN TRÌNH
+  // --------------------------------------------------
+
+  const updateKillItem = (pid: number, patch: Partial<KillItem>) => {
+    setKillItems((items) =>
+      items.map((item) =>
+        item.pid === pid ? { ...item, ...patch } : item
+      )
+    );
+  };
+
+  const openKillDialog = (pids: number[]) => {
+    const targets = processes.filter((process) => pids.includes(process.pid));
+
+    if (targets.length === 0) {
+      setError('Chưa chọn tiến trình nào (hoặc tiến trình đã không còn).');
+      return;
+    }
+
+    if (targets.length > MAX_KILL_BATCH) {
+      setError(
+        `Mỗi lần chỉ kết thúc tối đa ${MAX_KILL_BATCH} tiến trình. ` +
+        `Đã lấy ${MAX_KILL_BATCH} tiến trình đầu tiên.`
+      );
+    } else {
+      setError('');
+    }
+
+    setSuccess('');
+
+    setKillItems(
+      targets.slice(0, MAX_KILL_BATCH).map((process) => ({
+        pid: process.pid,
+        name: process.name || 'Unknown process',
+        status: 'sending',
+        message: '',
+      }))
+    );
+
+    setKillPhase('confirm');
+  };
+
+  const closeKillDialog = () => {
+    if (killPhase === 'running') return;
+
+    setKillPhase('closed');
+    setKillItems([]);
+  };
+
+  // Chờ Agent báo kết quả của một lệnh KILL_PROCESS (kiểm tra mỗi 0,4 giây).
+  const watchKillCommand = async (
+    commandId: number,
+    pid: number
+  ): Promise<boolean> => {
+    const deadline = Date.now() + 30000;
+
+    while (Date.now() < deadline) {
+      await sleep(400);
+
+      try {
+        const command = await getRemoteCommand(commandId);
+
+        if (command.status === 'COMPLETED') {
+          updateKillItem(pid, {
+            status: 'ok',
+            message: command.result || 'Agent đã kết thúc tiến trình.',
+          });
+          return true;
+        }
+
+        if (command.status === 'FAILED' || command.status === 'TIMEOUT') {
+          updateKillItem(pid, {
+            status: 'fail',
+            message:
+              command.errorMessage ||
+              (command.status === 'TIMEOUT'
+                ? 'Agent không phản hồi kịp (quá thời gian).'
+                : 'Agent không kết thúc được tiến trình.'),
+          });
+          return false;
+        }
+      } catch {
+        // Lỗi mạng thoáng qua: thử lại ở vòng sau.
+      }
+    }
+
+    updateKillItem(pid, {
+      status: 'fail',
+      message: 'Hết thời gian chờ Agent phản hồi.',
+    });
+
+    return false;
+  };
+
+  const executeKill = async () => {
+    if (!selectedClientId || !selectedClient || selectedClient.status !== 'ONLINE') {
+      setError('Máy Client hiện không ONLINE. Không thể gửi lệnh.');
+      return;
+    }
+
+    const items = killItems;
+
+    if (items.length === 0) return;
+
+    const clientId = selectedClientId;
+
+    setKillPhase('running');
+    setError('');
+    setSuccess('');
+
+    // Gửi đồng thời mọi lệnh; Agent xử lý song song từng PID.
+    const outcomes = await Promise.all(
+      items.map(async (item) => {
+        try {
+          const created = await createRemoteCommand(
+            clientId,
+            'KILL_PROCESS',
+            { pid: item.pid }
+          );
+
+          updateKillItem(item.pid, {
+            status: 'waiting',
+            message: `Đã tạo lệnh #${created.commandId}, đang chờ Agent...`,
+          });
+
+          const ok = await watchKillCommand(created.commandId, item.pid);
+
+          return { pid: item.pid, ok };
+        } catch (err) {
+          updateKillItem(item.pid, {
+            status: 'fail',
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Không thể gửi lệnh đến Agent.',
+          });
+
+          return { pid: item.pid, ok: false };
+        }
+      })
+    );
+
+    const okPids = outcomes.filter((o) => o.ok).map((o) => o.pid);
+
+    // Xác minh thật sự: lấy lại danh sách tiến trình trực tiếp rồi kiểm tra
+    // PID đã biến mất chưa (Agent báo xong nhưng tiến trình có thể tự khởi
+    // động lại hoặc bị kẹt).
+    if (okPids.length > 0) {
+      await sleep(800);
+
+      try {
+        const live = await fetchLiveProcesses(clientId);
+
+        if (selectedClientIdRef.current === clientId) {
+          const alive = new Set(live.map((process) => process.pid));
+
+          for (const pid of okPids) {
+            if (alive.has(pid)) {
+              updateKillItem(pid, {
+                status: 'fail',
+                message:
+                  'Agent báo đã dừng nhưng tiến trình vẫn còn trong danh sách ' +
+                  '(có thể được tự khởi động lại).',
+              });
+            }
+          }
+
+          setProcesses(live);
+          setProcessCollectedAt(new Date().toISOString());
+          setProcessError('');
+          setSelectedPids((current) =>
+            current.filter((pid) => alive.has(pid))
+          );
+        }
+      } catch {
+        // Không xác minh được: tạm gỡ các PID đã thành công khỏi danh sách.
+        const done = new Set(okPids);
+
+        setProcesses((current) =>
+          current.filter((process) => !done.has(process.pid))
+        );
+        setSelectedPids((current) =>
+          current.filter((pid) => !done.has(pid))
+        );
+      }
+    }
+
+    setKillPhase('done');
+    void loadCommands();
+  };
+
+  const retryFailedKills = () => {
+    const failed = killItems.filter((item) => item.status === 'fail');
+
+    openKillDialog(failed.map((item) => item.pid));
+  };
+
+  // --------------------------------------------------
+  // CHỌN TIẾN TRÌNH
+  // --------------------------------------------------
+
+  const togglePid = (pid: number) => {
+    setSelectedPids((current) =>
+      current.includes(pid)
+        ? current.filter((value) => value !== pid)
+        : [...current, pid]
+    );
+  };
+
+  const setPidsSelected = (pids: number[], selected: boolean) => {
+    setSelectedPids((current) => {
+      const next = new Set(current);
+
+      for (const pid of pids) {
+        if (selected) next.add(pid);
+        else next.delete(pid);
+      }
+
+      return [...next];
+    });
+  };
+
+  const toggleGroupExpanded = (key: string) => {
+    setExpandedGroups((current) =>
+      current.includes(key)
+        ? current.filter((value) => value !== key)
+        : [...current, key]
+    );
+  };
+
+  // Cảnh báo trước khi kết thúc các tiến trình nhạy cảm.
+  const killWarnings = useMemo(() => {
+    const warnings: string[] = [];
+
+    const targets = killItems
+      .map((item) => processes.find((process) => process.pid === item.pid))
+      .filter((process): process is ProcessRow => Boolean(process));
+
+    const browserMain = targets.filter((process) =>
+      describeProcess(process).includes('đóng = tắt cả trình duyệt')
+    );
+
+    if (browserMain.length > 0) {
+      warnings.push(
+        `Có ${browserMain.length} tiến trình chính của trình duyệt: kết thúc ` +
+        'sẽ đóng toàn bộ cửa sổ và tab của trình duyệt đó.'
+      );
+    }
+
+    const rootOwned = targets.filter((process) => process.user === 'root');
+
+    if (rootOwned.length > 0) {
+      warnings.push(
+        `Có ${rootOwned.length} tiến trình của root/hệ thống: có thể cần ` +
+        'quyền sudo trên Client và làm hệ thống mất ổn định.'
+      );
+    }
+
+    return warnings;
+  }, [killItems, processes]);
+
+  const renderProcessRow = (process: ProcessRow, nested: boolean) => {
+    const isSelected = selectedSet.has(process.pid);
+
+    return (
+      <tr
+        key={process.pid}
+        onClick={() => togglePid(process.pid)}
+        className={`border-t ${theme.divider} cursor-pointer transition-colors ${
+          isSelected ? theme.selectedRow : theme.cardHover
+        }`}
+      >
+        <td className="px-5 py-3">
+          <input
+            type="checkbox"
+            checked={isSelected}
+            onChange={() => togglePid(process.pid)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-4 h-4 accent-cyan-500 cursor-pointer"
+            aria-label={`Chọn tiến trình ${process.name} (PID ${process.pid})`}
+          />
+        </td>
+
+        <td className={`py-3 pr-5 ${nested ? 'pl-12' : 'pl-5'}`}>
+          <div className="flex items-center gap-2">
+            <div
+              className={`p-2 rounded-lg ${
+                isSelected
+                  ? 'bg-cyan-500/10 text-cyan-500'
+                  : isDark
+                    ? 'bg-slate-800 text-slate-400'
+                    : 'bg-slate-100 text-slate-500'
+              }`}
+            >
+              <Terminal size={15} />
+            </div>
+
+            <div className="min-w-0">
+              <p className={`text-sm font-semibold truncate max-w-[280px] ${theme.heading}`}>
+                {process.name || 'Unknown process'}
+              </p>
+
+              {describeProcess(process) && (
+                <p className="text-[10px] mt-0.5 font-semibold text-cyan-500">
+                  {describeProcess(process)}
+                </p>
+              )}
+
+              <p
+                className={`text-[10px] mt-0.5 truncate max-w-[280px] ${theme.muted}`}
+                title={process.commandLine || undefined}
+              >
+                {process.user ? `${process.user} · ` : ''}
+                {process.commandLine || '—'}
+              </p>
+            </div>
+          </div>
+        </td>
+
+        <td className="px-5 py-3">
+          <span className="font-mono text-xs font-bold text-cyan-500">
+            {process.pid}
+          </span>
+        </td>
+
+        <td className="px-5 py-3">
+          <div className="flex items-center gap-2">
+            <Cpu size={14} className={theme.muted} />
+            <span className={`text-xs font-semibold ${theme.heading}`}>
+              {formatNumber(process.cpuUsage)}%
+            </span>
+          </div>
+        </td>
+
+        <td className="px-5 py-3">
+          <div className="flex items-center gap-2">
+            <MemoryStick size={14} className={theme.muted} />
+            <span className={`text-xs font-semibold ${theme.heading}`}>
+              {formatBytes(process.memoryUsage)}
+            </span>
+          </div>
+        </td>
+
+        <td className="px-5 py-3">
+          <span
+            className={`inline-flex px-2.5 py-1 rounded-full text-[10px] font-bold ${processStatusColor(process.status, isDark)}`}
+          >
+            {processStatusLabel(process.status)}
+          </span>
+        </td>
+
+        <td className="px-5 py-3 text-right">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              openKillDialog([process.pid]);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-rose-500 hover:bg-rose-500/10 transition-colors"
+          >
+            <Trash2 size={13} />
+            Kết thúc
+          </button>
+        </td>
+      </tr>
+    );
+  };
+
+  const renderGroupRow = (group: ProcessGroup, expanded: boolean) => {
+    const pids = group.members.map((member) => member.pid);
+    const selectedCount = pids.filter((pid) => selectedSet.has(pid)).length;
+    const allSelected = selectedCount === pids.length;
+    const someSelected = selectedCount > 0 && !allSelected;
+
+    return (
+      <tr
+        key={`group-${group.key}`}
+        onClick={() => toggleGroupExpanded(group.key)}
+        className={`border-t ${theme.divider} cursor-pointer transition-colors ${
+          allSelected ? theme.selectedRow : theme.cardHover
+        }`}
+      >
+        <td className="px-5 py-3">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            ref={(el) => {
+              if (el) el.indeterminate = someSelected;
+            }}
+            onChange={() => setPidsSelected(pids, !allSelected)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-4 h-4 accent-cyan-500 cursor-pointer"
+            aria-label={`Chọn cả nhóm ${group.name}`}
+          />
+        </td>
+
+        <td className="px-5 py-3">
+          <div className="flex items-center gap-2">
+            <div
+              className={`p-2 rounded-lg ${
+                isDark ? 'bg-slate-800 text-cyan-400' : 'bg-slate-100 text-cyan-600'
+              }`}
+            >
+              <Layers size={15} />
+            </div>
+
+            <div className="min-w-0">
+              <p className={`text-sm font-semibold truncate max-w-[280px] ${theme.heading}`}>
+                {group.name}
+              </p>
+
+              <p className="text-[10px] mt-0.5 font-semibold text-cyan-500">
+                {group.members.length} tiến trình
+                {selectedCount > 0 ? ` · đã chọn ${selectedCount}` : ''}
+              </p>
+            </div>
+
+            {expanded
+              ? <ChevronDown size={16} className={theme.muted} />
+              : <ChevronRight size={16} className={theme.muted} />
+            }
+          </div>
+        </td>
+
+        <td className={`px-5 py-3 text-xs ${theme.muted}`}>—</td>
+
+        <td className="px-5 py-3">
+          <div className="flex items-center gap-2">
+            <Cpu size={14} className={theme.muted} />
+            <span className={`text-xs font-semibold ${theme.heading}`}>
+              {formatNumber(group.cpuUsage)}%
+            </span>
+          </div>
+        </td>
+
+        <td className="px-5 py-3">
+          <div className="flex items-center gap-2">
+            <MemoryStick size={14} className={theme.muted} />
+            <span className={`text-xs font-semibold ${theme.heading}`}>
+              {formatBytes(group.memoryUsage)}
+            </span>
+          </div>
+        </td>
+
+        <td className={`px-5 py-3 text-xs ${theme.muted}`}>Tổng nhóm</td>
+
+        <td className="px-5 py-3 text-right">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              openKillDialog(pids);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-rose-500 hover:bg-rose-500/10 transition-colors"
+          >
+            <Trash2 size={13} />
+            Kết thúc cả nhóm
+          </button>
+        </td>
+      </tr>
+    );
   };
 
   // --------------------------------------------------
@@ -838,7 +1551,7 @@ export default function RemoteCommandsPage() {
             value={selectedClientId}
             onChange={(e) => {
               setSelectedClientId(e.target.value);
-              setSelectedProcessPid(null);
+              setSelectedPids([]);
               setSelectedCommand(null);
               setProcessSearch('');
               setProcessError('');
@@ -956,6 +1669,15 @@ export default function RemoteCommandsPage() {
                 <button
                   key={action.type}
                   onClick={() => {
+                    if (action.type === 'KILL_PROCESS') {
+                      setSelectedCommand(null);
+                      processSectionRef.current?.scrollIntoView({
+                        behavior: 'smooth',
+                        block: 'start',
+                      });
+                      return;
+                    }
+
                     setSelectedCommand(
                       active ? null : action
                     );
@@ -999,80 +1721,14 @@ export default function RemoteCommandsPage() {
                   </p>
 
                   <div className="mt-4 text-[10px] font-bold tracking-wider text-rose-500">
-                    CẦN XÁC NHẬN
+                    {action.type === 'KILL_PROCESS'
+                      ? 'CHỌN Ở BẢNG TIẾN TRÌNH'
+                      : 'CẦN XÁC NHẬN'}
                   </div>
                 </button>
               );
             })}
           </div>
-
-          {/* KILL PROCESS SELECTED INFORMATION */}
-
-          {selectedCommand?.type === 'KILL_PROCESS' && (
-            <div
-              className={`mt-5 p-4 rounded-xl border ${
-                selectedProcess
-                  ? 'border-rose-500/30 bg-rose-500/5'
-                  : theme.divider
-              }`}
-            >
-              <div className="flex items-start gap-3">
-                <div className="p-2 rounded-lg bg-rose-500/10 text-rose-500">
-                  <Trash2 size={19} />
-                </div>
-
-                <div className="flex-1 min-w-0">
-                  <h3 className={`text-sm font-bold ${theme.heading}`}>
-                    Tiến trình cần kết thúc
-                  </h3>
-
-                  <p className={`text-xs mt-1 ${theme.muted}`}>
-                    Chọn tiến trình ở danh sách bên dưới. PID sẽ được
-                    điền tự động.
-                  </p>
-
-                  {selectedProcess ? (
-                    <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <p className={`text-[10px] ${theme.muted}`}>
-                          TÊN TIẾN TRÌNH
-                        </p>
-
-                        <p className={`mt-1 text-sm font-semibold break-all ${theme.heading}`}>
-                          {selectedProcess.name}
-                        </p>
-                      </div>
-
-                      <div>
-                        <p className={`text-[10px] ${theme.muted}`}>
-                          PROCESS ID
-                        </p>
-
-                        <p className="mt-1 text-sm font-mono font-bold text-cyan-500">
-                          {selectedProcess.pid}
-                        </p>
-                      </div>
-
-                      <div>
-                        <p className={`text-[10px] ${theme.muted}`}>
-                          TRẠNG THÁI
-                        </p>
-
-                        <p className={`mt-1 text-sm font-semibold ${theme.heading}`}>
-                          {processStatusLabel(selectedProcess.status)}
-                        </p>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="mt-3 text-xs text-amber-500">
-                      Chưa chọn tiến trình. Hãy chọn một dòng trong bảng
-                      tiến trình bên dưới.
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
 
           {/* COMMAND CONFIRMATION */}
 
@@ -1097,12 +1753,7 @@ export default function RemoteCommandsPage() {
                     </p>
 
                     <p className={`text-xs mt-1 ${theme.muted}`}>
-                      {selectedCommand.type === 'KILL_PROCESS'
-                        ? selectedProcess
-                          ? `Kết thúc ${selectedProcess.name} (PID ${selectedProcess.pid}) trên ${selectedClient?.hostname || 'Client'}.`
-                          : 'Bạn cần chọn tiến trình trước khi gửi lệnh.'
-                        : `${selectedClient?.hostname || 'Chưa chọn Client'}. Agent sẽ nhận và thực thi lệnh nếu đủ điều kiện.`
-                      }
+                      {`${selectedClient?.hostname || 'Chưa chọn Client'}. Agent sẽ nhận và thực thi lệnh nếu đủ điều kiện.`}
                     </p>
                   </div>
                 </div>
@@ -1111,7 +1762,6 @@ export default function RemoteCommandsPage() {
                   <button
                     onClick={() => {
                       setSelectedCommand(null);
-                      setSelectedProcessPid(null);
                     }}
                     disabled={sending}
                     className={`px-4 py-2.5 rounded-lg border text-sm font-medium ${theme.divider} ${theme.cardHover}`}
@@ -1124,11 +1774,7 @@ export default function RemoteCommandsPage() {
                     disabled={
                       sending ||
                       !selectedClientId ||
-                      selectedClient?.status !== 'ONLINE' ||
-                      (
-                        selectedCommand.type === 'KILL_PROCESS' &&
-                        !selectedProcess
-                      )
+                      selectedClient?.status !== 'ONLINE'
                     }
                     className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
                   >
@@ -1150,7 +1796,10 @@ export default function RemoteCommandsPage() {
           RUNNING PROCESS LIST
       ================================================= */}
 
-      <section className={`rounded-2xl border overflow-hidden mb-7 ${theme.card}`}>
+      <section
+        ref={processSectionRef}
+        className={`rounded-2xl border overflow-hidden mb-7 scroll-mt-4 ${theme.card}`}
+      >
         {/* PROCESS HEADER */}
 
         <div className={`p-5 border-b ${theme.divider}`}>
@@ -1179,6 +1828,9 @@ export default function RemoteCommandsPage() {
 
                 <span className={theme.muted}>
                   {processes.length} tiến trình
+                  {selectedPids.length > 0
+                    ? ` · đã chọn ${selectedPids.length}`
+                    : ''}
                 </span>
               </div>
 
@@ -1221,6 +1873,19 @@ export default function RemoteCommandsPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => setGroupByName((current) => !current)}
+                disabled={!selectedClientId}
+                className={`flex items-center gap-1.5 px-3 py-2.5 rounded-lg border text-xs font-semibold disabled:opacity-50 ${
+                  groupByName
+                    ? 'border-cyan-500 bg-cyan-500/10 text-cyan-500'
+                    : `${theme.divider} ${theme.muted}`
+                }`}
+              >
+                <Layers size={14} />
+                Gom theo tên
+              </button>
+
               <ListFilter size={15} className={theme.muted} />
 
               <span className={`text-xs ${theme.muted}`}>
@@ -1266,7 +1931,22 @@ export default function RemoteCommandsPage() {
             <thead className={theme.tableHead}>
               <tr className="text-[11px] uppercase tracking-wider">
                 <th className="px-5 py-4 font-semibold w-12">
-                  Chọn
+                  <input
+                    type="checkbox"
+                    checked={allFilteredSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = someFilteredSelected;
+                    }}
+                    onChange={() =>
+                      setPidsSelected(
+                        filteredProcesses.map((process) => process.pid),
+                        !allFilteredSelected
+                      )
+                    }
+                    disabled={filteredProcesses.length === 0}
+                    className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                    aria-label="Chọn tất cả tiến trình đang hiển thị"
+                  />
                 </th>
 
                 <th className="px-5 py-4 font-semibold">
@@ -1373,7 +2053,7 @@ export default function RemoteCommandsPage() {
                     </button>
                   </td>
                 </tr>
-              ) : displayedProcesses.length === 0 ? (
+              ) : displayedGroups.length === 0 ? (
                 <tr>
                   <td
                     colSpan={7}
@@ -1391,134 +2071,22 @@ export default function RemoteCommandsPage() {
                   </td>
                 </tr>
               ) : (
-                displayedProcesses.map((process) => {
-                  const isSelected =
-                    selectedProcessPid === process.pid;
+                displayedGroups.map((group) => {
+                  if (group.members.length === 1) {
+                    return renderProcessRow(group.members[0], false);
+                  }
+
+                  const expanded = expandedGroups.includes(group.key);
 
                   return (
-                    <tr
-                      key={process.pid}
-                      onClick={() => {
-                        setSelectedProcessPid(process.pid);
-                        setSelectedCommand(
-                          COMMAND_ACTIONS.find(
-                            (action) => action.type === 'KILL_PROCESS'
-                          ) ?? null
-                        );
-                        setError('');
-                        setSuccess('');
-                      }}
-                      className={`border-t ${theme.divider} cursor-pointer transition-colors ${
-                        isSelected
-                          ? theme.selectedRow
-                          : theme.cardHover
-                      }`}
-                    >
-                      <td className="px-5 py-3.5">
-                        <div
-                          className={`w-4 h-4 rounded-full border flex items-center justify-center ${
-                            isSelected
-                              ? 'border-cyan-500 bg-cyan-500'
-                              : isDark
-                                ? 'border-slate-600'
-                                : 'border-slate-300'
-                          }`}
-                        >
-                          {isSelected && (
-                            <CheckCircle2
-                              size={12}
-                              className="text-white"
-                            />
-                          )}
-                        </div>
-                      </td>
+                    <React.Fragment key={group.key}>
+                      {renderGroupRow(group, expanded)}
 
-                      <td className="px-5 py-3.5">
-                        <div className="flex items-center gap-2">
-                          <div
-                            className={`p-2 rounded-lg ${
-                              isSelected
-                                ? 'bg-cyan-500/10 text-cyan-500'
-                                : isDark
-                                  ? 'bg-slate-800 text-slate-400'
-                                  : 'bg-slate-100 text-slate-500'
-                            }`}
-                          >
-                            <Terminal size={15} />
-                          </div>
-
-                          <div className="min-w-0">
-                            <p className={`text-sm font-semibold truncate max-w-[260px] ${theme.heading}`}>
-                              {process.name || 'Unknown process'}
-                            </p>
-
-                            <p className={`text-[10px] mt-0.5 ${theme.muted}`}>
-                              {isSelected
-                                ? 'Đang được chọn'
-                                : 'Nhấn để chọn tiến trình'
-                              }
-                            </p>
-                          </div>
-                        </div>
-                      </td>
-
-                      <td className="px-5 py-3.5">
-                        <span className="font-mono text-xs font-bold text-cyan-500">
-                          {process.pid}
-                        </span>
-                      </td>
-
-                      <td className="px-5 py-3.5">
-                        <div className="flex items-center gap-2">
-                          <Cpu size={14} className={theme.muted} />
-
-                          <span className={`text-xs font-semibold ${theme.heading}`}>
-                            {formatNumber(process.cpuUsage)}%
-                          </span>
-                        </div>
-                      </td>
-
-                      <td className="px-5 py-3.5">
-                        <div className="flex items-center gap-2">
-                          <MemoryStick size={14} className={theme.muted} />
-
-                          <span className={`text-xs font-semibold ${theme.heading}`}>
-                            {formatNumber(process.memoryUsage)}
-                          </span>
-                        </div>
-                      </td>
-
-                      <td className="px-5 py-3.5">
-                        <span
-                          className={`inline-flex px-2.5 py-1 rounded-full text-[10px] font-bold ${processStatusColor(process.status, isDark)}`}
-                        >
-                          {processStatusLabel(process.status)}
-                        </span>
-                      </td>
-
-                      <td className="px-5 py-3.5 text-right">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-
-                            setSelectedProcessPid(process.pid);
-
-                            setSelectedCommand(
-                              COMMAND_ACTIONS.find(
-                                (action) => action.type === 'KILL_PROCESS'
-                              ) ?? null
-                            );
-
-                            setError('');
-                            setSuccess('');
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-rose-500 hover:bg-rose-500/10 transition-colors"
-                        >
-                          <Trash2 size={13} />
-                          Chọn để kết thúc
-                        </button>
-                      </td>
-                    </tr>
+                      {expanded &&
+                        group.members.map((member) =>
+                          renderProcessRow(member, true)
+                        )}
+                    </React.Fragment>
                   );
                 })
               )}
@@ -1530,11 +2098,12 @@ export default function RemoteCommandsPage() {
 
         <div className={`px-5 py-3 border-t ${theme.divider} flex flex-col md:flex-row md:items-center justify-between gap-2`}>
           <div className={`text-xs ${theme.muted}`}>
-            Hiển thị {displayedProcesses.length} / {filteredProcesses.length} tiến trình phù hợp
+            {filteredProcesses.length} tiến trình phù hợp
+            {groupByName ? ` · ${displayedGroups.length} / ${processGroups.length} nhóm` : ''}
           </div>
 
           <div className={`flex flex-wrap items-center gap-3 text-xs ${theme.muted}`}>
-            {filteredProcesses.length > 100 && (
+            {processGroups.length > 100 && (
               <button
                 onClick={() => setShowAllProcesses((current) => !current)}
                 className="text-cyan-500 hover:text-cyan-400 font-semibold"
@@ -1551,7 +2120,7 @@ export default function RemoteCommandsPage() {
             </span>
 
             <span>
-              Tự cập nhật mỗi 5 giây
+              Tự cập nhật mỗi 10 giây
             </span>
           </div>
         </div>
@@ -1901,6 +2470,223 @@ export default function RemoteCommandsPage() {
               >
                 Đóng
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================
+          THANH HÀNH ĐỘNG NỔI KHI ĐÃ CHỌN TIẾN TRÌNH
+      ================================================= */}
+
+      {killPhase === 'closed' && selectedPids.length > 0 && (
+        <div
+          className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-3 rounded-2xl border shadow-2xl ${theme.card}`}
+        >
+          <span className={`text-sm font-semibold ${theme.heading}`}>
+            Đã chọn {selectedPids.length} tiến trình
+          </span>
+
+          <button
+            onClick={() => setSelectedPids([])}
+            className={`px-3 py-2 rounded-lg border text-xs font-medium ${theme.divider} ${theme.cardHover}`}
+          >
+            Bỏ chọn
+          </button>
+
+          <button
+            onClick={() => openKillDialog(selectedPids)}
+            disabled={selectedClient?.status !== 'ONLINE'}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <Trash2 size={14} />
+            Kết thúc {selectedPids.length} tiến trình
+          </button>
+        </div>
+      )}
+
+      {/* =================================================
+          HỘP THOẠI XÁC NHẬN / THEO DÕI KẾT THÚC TIẾN TRÌNH
+      ================================================= */}
+
+      {killPhase !== 'closed' && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60"
+          onClick={closeKillDialog}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl border shadow-2xl ${theme.card}`}
+          >
+            <div className={`p-5 border-b flex items-start gap-3 ${theme.divider}`}>
+              <div className="p-2 rounded-lg bg-rose-500/10 text-rose-500">
+                <Trash2 size={20} />
+              </div>
+
+              <div className="flex-1 min-w-0">
+                <h3 className={`font-bold ${theme.heading}`}>
+                  {killPhase === 'confirm'
+                    ? `Kết thúc ${killItems.length} tiến trình?`
+                    : killPhase === 'running'
+                      ? 'Đang kết thúc tiến trình...'
+                      : 'Kết quả kết thúc tiến trình'}
+                </h3>
+
+                <p className={`text-xs mt-1 ${theme.muted}`}>
+                  Máy: {selectedClient?.hostname || selectedClientId}
+                  {killPhase === 'done' && (
+                    <>
+                      {' · '}
+                      Thành công{' '}
+                      {killItems.filter((item) => item.status === 'ok').length}
+                      {' / '}
+                      {killItems.length}
+                    </>
+                  )}
+                </p>
+              </div>
+
+              {killPhase !== 'running' && (
+                <button onClick={closeKillDialog} className={theme.muted}>
+                  <X size={18} />
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {killPhase === 'confirm' && killWarnings.length > 0 && (
+                <div
+                  className={`p-3 rounded-xl border text-xs space-y-1.5 ${
+                    isDark
+                      ? 'border-amber-500/30 bg-amber-500/5 text-amber-300'
+                      : 'border-amber-200 bg-amber-50 text-amber-800'
+                  }`}
+                >
+                  {killWarnings.map((warning) => (
+                    <div key={warning} className="flex items-start gap-2">
+                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                      <span>{warning}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {killPhase === 'confirm' && (
+                <p className={`text-xs ${theme.muted}`}>
+                  Agent sẽ gửi SIGTERM, nếu tiến trình không thoát sẽ dùng
+                  SIGKILL rồi kiểm tra lại. Hành động này không thể hoàn tác.
+                </p>
+              )}
+
+              <ul className="space-y-2">
+                {killItems.map((item) => (
+                  <li
+                    key={item.pid}
+                    className={`flex items-start gap-3 p-3 rounded-xl border ${theme.divider}`}
+                  >
+                    <div className="mt-0.5 shrink-0">
+                      {killPhase === 'confirm' ? (
+                        <Terminal size={16} className={theme.muted} />
+                      ) : item.status === 'ok' ? (
+                        <CheckCircle2 size={16} className="text-emerald-500" />
+                      ) : item.status === 'fail' ? (
+                        <XCircle size={16} className="text-rose-500" />
+                      ) : (
+                        <Loader2 size={16} className="animate-spin text-cyan-500" />
+                      )}
+                    </div>
+
+                    <div className="flex-1 min-w-0">
+                      <p className={`text-sm font-semibold break-all ${theme.heading}`}>
+                        {item.name}
+                        <span className="ml-2 font-mono text-xs font-bold text-cyan-500">
+                          PID {item.pid}
+                        </span>
+                      </p>
+
+                      {killPhase !== 'confirm' && item.message && (
+                        <p
+                          className={`text-xs mt-1 break-words ${
+                            item.status === 'fail'
+                              ? 'text-rose-500'
+                              : item.status === 'ok'
+                                ? 'text-emerald-500'
+                                : theme.muted
+                          }`}
+                        >
+                          {item.message}
+                        </p>
+                      )}
+                    </div>
+
+                    {killPhase === 'confirm' && (
+                      <button
+                        onClick={() =>
+                          setKillItems((items) =>
+                            items.filter((value) => value.pid !== item.pid)
+                          )
+                        }
+                        className={`${theme.muted} hover:text-rose-500`}
+                        aria-label={`Bỏ ${item.name} khỏi danh sách`}
+                      >
+                        <X size={15} />
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div className={`p-4 border-t flex items-center justify-end gap-2 ${theme.divider}`}>
+              {killPhase === 'confirm' && (
+                <>
+                  <button
+                    onClick={closeKillDialog}
+                    className={`px-4 py-2.5 rounded-lg border text-sm font-medium ${theme.divider} ${theme.cardHover}`}
+                  >
+                    Hủy
+                  </button>
+
+                  <button
+                    onClick={() => void executeKill()}
+                    disabled={killItems.length === 0}
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <ShieldAlert size={16} />
+                    Xác nhận kết thúc {killItems.length} tiến trình
+                  </button>
+                </>
+              )}
+
+              {killPhase === 'running' && (
+                <button
+                  disabled
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-slate-600 text-white text-sm font-semibold opacity-60"
+                >
+                  <Loader2 size={16} className="animate-spin" />
+                  Đang xử lý...
+                </button>
+              )}
+
+              {killPhase === 'done' && (
+                <>
+                  {killItems.some((item) => item.status === 'fail') && (
+                    <button
+                      onClick={retryFailedKills}
+                      className="px-4 py-2.5 rounded-lg border border-rose-500/40 text-rose-500 text-sm font-semibold hover:bg-rose-500/10"
+                    >
+                      Thử lại tiến trình thất bại
+                    </button>
+                  )}
+
+                  <button
+                    onClick={closeKillDialog}
+                    className="px-5 py-2.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-semibold"
+                  >
+                    Đóng
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

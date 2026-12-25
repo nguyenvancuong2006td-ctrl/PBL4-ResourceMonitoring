@@ -7,15 +7,23 @@ import pbl4.agent.service.RemoteCommandExecutor;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class RemoteCommandScheduler implements AutoCloseable {
 
-    private static final long INITIAL_DELAY_SECONDS = 5;
-    private static final long POLLING_INTERVAL_SECONDS = 5;
+    // Polling nhanh: độ trễ nhận lệnh trung bình chỉ ~0,5 giây
+    // (trước đây 5 giây -> trung bình 2,5 giây, tối đa 5 giây).
+    private static final long INITIAL_DELAY_MS = 1000;
+    private static final long POLLING_INTERVAL_MS = 1000;
+
+    // Số lần thử lại khi gọi Server (lỗi mạng thoáng qua)
+    private static final int HTTP_RETRY_ATTEMPTS = 3;
+    private static final long HTTP_RETRY_DELAY_MS = 200;
 
     private final ServerClient serverClient;
     private final RemoteCommandExecutor commandExecutor;
@@ -25,6 +33,38 @@ public class RemoteCommandScheduler implements AutoCloseable {
                 Thread thread = new Thread(
                         runnable,
                         "remote-command-scheduler"
+                );
+
+                thread.setDaemon(true);
+
+                return thread;
+            });
+
+    /*
+     * Lệnh KILL_PROCESS chạy song song, độc lập: không phải chờ
+     * lệnh khác và không chặn vòng polling.
+     */
+    private final ExecutorService killWorker =
+            Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(
+                        runnable,
+                        "remote-command-kill"
+                );
+
+                thread.setDaemon(true);
+
+                return thread;
+            });
+
+    /*
+     * Các lệnh còn lại (Shutdown, Restart, chia sẻ màn hình)
+     * chạy lần lượt theo thứ tự nhận để tránh chạy chồng chéo.
+     */
+    private final ExecutorService serialWorker =
+            Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(
+                        runnable,
+                        "remote-command-worker"
                 );
 
                 thread.setDaemon(true);
@@ -98,16 +138,16 @@ public class RemoteCommandScheduler implements AutoCloseable {
         try {
             scheduler.scheduleWithFixedDelay(
                     this::pollCommandsSafely,
-                    INITIAL_DELAY_SECONDS,
-                    POLLING_INTERVAL_SECONDS,
-                    TimeUnit.SECONDS
+                    INITIAL_DELAY_MS,
+                    POLLING_INTERVAL_MS,
+                    TimeUnit.MILLISECONDS
             );
 
             System.out.println(
                     "Remote Command Scheduler đã khởi động. "
                             + "Chu kỳ polling: "
-                            + POLLING_INTERVAL_SECONDS
-                            + " giây."
+                            + POLLING_INTERVAL_MS
+                            + " ms."
             );
 
         } catch (RuntimeException e) {
@@ -168,25 +208,137 @@ public class RemoteCommandScheduler implements AutoCloseable {
                 }
 
                 /*
-                 * Mỗi lệnh được xử lý độc lập.
-                 * Một lệnh lỗi không ngăn các lệnh khác
-                 * trong cùng danh sách được kiểm tra.
+                 * Giao lệnh cho luồng xử lý riêng, vòng polling
+                 * quay lại hỏi Server ngay lập tức.
                  */
-                try {
-                    processCommand(command);
-
-                } catch (Exception e) {
-                    System.err.println(
-                            "[REMOTE] Lỗi xử lý commandId="
-                                    + command.getCommandId()
-                                    + ": "
-                                    + safeMessage(e)
-                    );
-                }
+                dispatch(command);
             }
 
         } finally {
             polling.set(false);
+        }
+    }
+
+    /**
+     * KILL_PROCESS chạy song song; các lệnh khác chạy tuần tự.
+     */
+    private void dispatch(RemoteCommandData command) {
+
+        // KILL_PROCESS và LIST_PROCESSES chạy song song: nhanh, độc lập,
+        // không được phép bị chặn sau Shutdown/Restart/chia sẻ màn hình.
+        String type = command.getCommandType().trim();
+
+        boolean parallel = "KILL_PROCESS".equalsIgnoreCase(type)
+                || "LIST_PROCESSES".equalsIgnoreCase(type);
+
+        ExecutorService target = parallel ? killWorker : serialWorker;
+
+        try {
+            target.execute(() -> runCommandSafely(command));
+
+        } catch (RejectedExecutionException e) {
+            System.err.println(
+                    "[REMOTE] Không thể giao commandId="
+                            + command.getCommandId()
+                            + " (Scheduler đã dừng)."
+            );
+        }
+    }
+
+    private void runCommandSafely(RemoteCommandData command) {
+
+        try {
+            processCommand(command);
+
+        } catch (Exception e) {
+            System.err.println(
+                    "[REMOTE] Lỗi xử lý commandId="
+                            + command.getCommandId()
+                            + ": "
+                            + safeMessage(e)
+            );
+        }
+    }
+
+    /**
+     * Báo RUNNING, thử lại vài lần nếu mạng chập chờn.
+     */
+    private boolean markRunningWithRetry(Long commandId) {
+
+        for (int attempt = 1; attempt <= HTTP_RETRY_ATTEMPTS; attempt++) {
+
+            if (serverClient.markCommandRunning(commandId)) {
+                return true;
+            }
+
+            if (attempt < HTTP_RETRY_ATTEMPTS) {
+                sleepQuietly(HTTP_RETRY_DELAY_MS);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Báo kết quả, thử lại vài lần nếu mạng chập chờn.
+     * Nếu không gửi được, lệnh đã chạy xong vẫn nằm ở RUNNING
+     * rồi bị TIMEOUT - nhìn như "thất bại" dù đã thực hiện thành công.
+     */
+    private boolean reportWithRetry(
+            Long commandId,
+            boolean success,
+            String result,
+            String errorMessage) {
+
+        for (int attempt = 1; attempt <= HTTP_RETRY_ATTEMPTS; attempt++) {
+
+            if (serverClient.reportCommandResult(
+                    commandId,
+                    success,
+                    result,
+                    errorMessage)) {
+
+                return true;
+            }
+
+            if (attempt < HTTP_RETRY_ATTEMPTS) {
+                sleepQuietly(HTTP_RETRY_DELAY_MS);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Gửi danh sách tiến trình lên Server (thử lại vài lần).
+     *
+     * @return nội dung ngắn để ghi vào kết quả lệnh
+     */
+    private String uploadProcessList(Long commandId, String json) {
+
+        for (int attempt = 1; attempt <= HTTP_RETRY_ATTEMPTS; attempt++) {
+
+            if (serverClient.uploadProcessList(commandId, json)) {
+                return "Đã gửi danh sách tiến trình.";
+            }
+
+            if (attempt < HTTP_RETRY_ATTEMPTS) {
+                sleepQuietly(HTTP_RETRY_DELAY_MS);
+            }
+        }
+
+        throw new IllegalStateException(
+                "Không gửi được danh sách tiến trình lên Server."
+        );
+    }
+
+    private void sleepQuietly(long millis) {
+
+        try {
+            Thread.sleep(millis);
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -222,7 +374,7 @@ public class RemoteCommandScheduler implements AutoCloseable {
          * chuyển trạng thái sang RUNNING.
          */
         boolean markedRunning =
-                serverClient.markCommandRunning(commandId);
+                markRunningWithRetry(commandId);
 
         if (!markedRunning) {
             /*
@@ -266,10 +418,21 @@ public class RemoteCommandScheduler implements AutoCloseable {
             String result = commandExecutor.execute(command);
 
             /*
+             * LIST_PROCESSES: kết quả là JSON lớn, gửi qua endpoint riêng
+             * TRƯỚC khi báo COMPLETED để giao diện thấy COMPLETED là có
+             * dữ liệu ngay.
+             */
+            if ("LIST_PROCESSES".equalsIgnoreCase(
+                    command.getCommandType().trim())) {
+
+                result = uploadProcessList(commandId, result);
+            }
+
+            /*
              * Gửi kết quả thành công về Server.
              */
             boolean reported =
-                    serverClient.reportCommandResult(
+                    reportWithRetry(
                             commandId,
                             true,
                             result,
@@ -356,7 +519,7 @@ public class RemoteCommandScheduler implements AutoCloseable {
 
         try {
             boolean reported =
-                    serverClient.reportCommandResult(
+                    reportWithRetry(
                             commandId,
                             false,
                             null,
@@ -411,6 +574,8 @@ public class RemoteCommandScheduler implements AutoCloseable {
         }
 
         scheduler.shutdownNow();
+        killWorker.shutdownNow();
+        serialWorker.shutdownNow();
 
         System.out.println(
                 "[REMOTE] Remote Command Scheduler đã dừng."

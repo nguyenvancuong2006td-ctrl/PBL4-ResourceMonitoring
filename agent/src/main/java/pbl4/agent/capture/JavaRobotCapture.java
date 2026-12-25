@@ -3,6 +3,8 @@ package pbl4.agent.capture;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import pbl4.agent.util.LatestSlot;
+
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
 import javax.imageio.ImageWriteParam;
@@ -27,6 +29,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -60,9 +63,36 @@ public class JavaRobotCapture implements AutoCloseable {
     private static final long KEEP_ALIVE_NANOS =
             TimeUnit.SECONDS.toNanos(KEEP_ALIVE_SECONDS);
 
+    // Khi có thao tác chuột/bàn phím từ xa, thu nhanh hơn trong chừng này
+    // thời gian để hiệu ứng (mở menu, gõ chữ...) hiện ra gần như tức thì
+    private static final long BOOST_NANOS = TimeUnit.MILLISECONDS.toNanos(600);
+    private static final int BOOST_FPS = 30;
+
+    private static final long STATS_INTERVAL_NANOS = 10_000_000_000L;
+
+    /** Ảnh chụp + vị trí con trỏ, chuyền từ luồng thu sang luồng mã hóa. */
+    private static final class Job {
+
+        final BufferedImage shot;
+        final Point cursor;
+
+        Job(BufferedImage shot, Point cursor) {
+            this.shot = shot;
+            this.cursor = cursor;
+        }
+    }
+
     private final int fps;
     private final int maxWidth;
     private final float quality;
+
+    // Hộp thư giữa luồng thu và luồng mã hóa: chỉ giữ ảnh mới nhất, nên
+    // mã hóa chậm thì ảnh cũ bị bỏ chứ không xếp hàng
+    private final LatestSlot<Job> jobSlot = new LatestSlot<>();
+
+    private volatile boolean forceNext = false;
+    private volatile long boostUntil = 0;
+    private volatile boolean streamingAnnounced = false;
 
     private final Consumer<byte[]> frameListener;
     private final Consumer<String> eventListener;
@@ -73,6 +103,7 @@ public class JavaRobotCapture implements AutoCloseable {
     private final AtomicBoolean stopping = new AtomicBoolean(false);
 
     private volatile Thread thread;
+    private volatile Thread encodeThread;
 
     // Chỉ dùng trên luồng thu (được khởi tạo trước khi luồng chạy)
     private Robot robot;
@@ -175,12 +206,42 @@ public class JavaRobotCapture implements AutoCloseable {
                         + ", max-width=" + maxWidth
                         + ", quality=" + Math.round(quality * 100));
 
+        Thread enc = new Thread(this::encodeLoop, "java-robot-encode");
+        enc.setDaemon(true);
+
+        encodeThread = enc;
+
         Thread t = new Thread(this::captureLoop, "java-robot-capture");
         t.setDaemon(true);
 
         thread = t;
 
+        enc.start();
         t.start();
+    }
+
+    /**
+     * Báo có thao tác điều khiển từ xa. Gọi cho mỗi sự kiện INPUT (rất rẻ):
+     * thu màn hình ngay và giữ nhịp cao thêm một lúc.
+     */
+    public void noteActivity() {
+
+        long now = System.nanoTime();
+
+        boolean wasIdle = now - boostUntil > 0;
+
+        boostUntil = now + BOOST_NANOS;
+
+        if (wasIdle) {
+
+            forceNext = true;
+
+            Thread t = thread;
+
+            if (t != null) {
+                LockSupport.unpark(t);
+            }
+        }
     }
 
     private void initEncoder() throws IOException {
@@ -198,21 +259,27 @@ public class JavaRobotCapture implements AutoCloseable {
         writeParam = writer.getDefaultWriteParam();
         writeParam.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
         writeParam.setCompressionQuality(quality);
+        writeParam.setProgressiveMode(ImageWriteParam.MODE_DISABLED);
     }
 
     // ==================================================================
     // VÒNG LẶP THU
     // ==================================================================
 
+    /**
+     * Luồng 1: chụp màn hình theo nhịp, phát hiện thay đổi, chuyển ảnh mới
+     * nhất sang luồng mã hóa. Không mã hóa, không chờ mạng nên nhịp chụp
+     * luôn đều.
+     */
     private void captureLoop() {
 
-        final long intervalNanos = 1_000_000_000L / fps;
+        final long idleInterval = 1_000_000_000L / fps;
+        final long boostInterval = 1_000_000_000L / Math.max(fps, BOOST_FPS);
 
         long nextTick = System.nanoTime();
-        long lastSentAt = 0;
+        long lastQueuedAt = 0;
 
-        boolean sentAny = false;
-        boolean failed = false;
+        boolean queuedAny = false;
 
         int[] previousPixels = null;
         Point previousCursor = null;
@@ -220,89 +287,179 @@ public class JavaRobotCapture implements AutoCloseable {
         try {
             while (!stopping.get()) {
 
+                forceNext = false;
+
                 BufferedImage shot = robot.createScreenCapture(screenBounds);
                 Point cursor = readCursor();
                 int[] pixels = pixelsOf(shot);
 
-                boolean unchanged = sentAny
+                boolean unchanged = queuedAny
                         && pixels != null
                         && previousPixels != null
                         && Arrays.equals(pixels, previousPixels)
                         && Objects.equals(cursor, previousCursor);
 
                 boolean keepAliveDue =
-                        System.nanoTime() - lastSentAt >= KEEP_ALIVE_NANOS;
+                        System.nanoTime() - lastQueuedAt >= KEEP_ALIVE_NANOS;
 
                 if (!unchanged || keepAliveDue) {
 
-                    byte[] jpeg = encode(render(shot, cursor));
+                    jobSlot.put(new Job(shot, cursor));
 
-                    try {
-                        frameListener.accept(jpeg);
-
-                    } catch (RuntimeException e) {
-
-                        System.err.println(
-                                "[JAVA CAPTURE] Lỗi xử lý khung hình: "
-                                        + describe(e));
-                    }
-
-                    lastSentAt = System.nanoTime();
-
-                    if (!sentAny) {
-                        sentAny = true;
-
-                        emit("STATUS", "STREAMING", "Đang truyền màn hình.");
-                    }
+                    lastQueuedAt = System.nanoTime();
+                    queuedAny = true;
                 }
 
                 previousPixels = pixels;
                 previousCursor = cursor;
 
-                // Giữ nhịp theo FPS; nếu bị chậm thì không cố đuổi kịp
-                nextTick += intervalNanos;
+                boolean boosted = System.nanoTime() - boostUntil < 0;
 
-                long wait = nextTick - System.nanoTime();
+                nextTick += boosted ? boostInterval : idleInterval;
 
-                if (wait > 0) {
-                    TimeUnit.NANOSECONDS.sleep(wait);
-                } else {
+                // Giữ nhịp; nếu bị chậm thì không cố đuổi kịp
+                if (nextTick - System.nanoTime() <= 0) {
+
                     nextTick = System.nanoTime();
+
+                } else {
+
+                    long wait;
+
+                    // Có thể được đánh thức sớm bởi noteActivity()
+                    while (!stopping.get()
+                            && !forceNext
+                            && (wait = nextTick - System.nanoTime()) > 0) {
+
+                        LockSupport.parkNanos(this, wait);
+                    }
+                }
+
+                if (forceNext) {
+                    nextTick = System.nanoTime();
+                }
+            }
+
+        } catch (Throwable e) {
+
+            fail(e);
+
+        } finally {
+
+            jobSlot.close();
+        }
+    }
+
+    /**
+     * Luồng 2: nhận ảnh mới nhất, vẽ con trỏ / thu nhỏ, mã hóa JPEG rồi giao
+     * cho frameListener. Mã hóa chậm hơn nhịp chụp thì ảnh cũ bị bỏ.
+     */
+    private void encodeLoop() {
+
+        long statsStart = System.nanoTime();
+        long frames = 0;
+        long bytes = 0;
+        long encodeNanos = 0;
+
+        try {
+            while (!stopping.get()) {
+
+                Job job = jobSlot.take();
+
+                if (job == null) {
+                    return;
+                }
+
+                long begin = System.nanoTime();
+
+                byte[] jpeg = encode(render(job.shot, job.cursor));
+
+                long end = System.nanoTime();
+
+                frames++;
+                bytes += jpeg.length;
+                encodeNanos += end - begin;
+
+                try {
+                    frameListener.accept(jpeg);
+
+                } catch (RuntimeException e) {
+
+                    System.err.println(
+                            "[JAVA CAPTURE] Lỗi xử lý khung hình: "
+                                    + describe(e));
+                }
+
+                if (!streamingAnnounced) {
+
+                    streamingAnnounced = true;
+
+                    emit("STATUS", "STREAMING", "Đang truyền màn hình.");
+                }
+
+                if (end - statsStart >= STATS_INTERVAL_NANOS) {
+
+                    double seconds = (end - statsStart) / 1e9;
+
+                    System.out.printf(
+                            "[JAVA CAPTURE] %.1f fps mã hóa, %.0f KB/khung, "
+                                    + "mã hóa mất %.1f ms/khung, bỏ %d ảnh "
+                                    + "(mã hóa chậm hơn khâu chụp)%n",
+                            frames / seconds,
+                            frames == 0 ? 0 : bytes / 1024.0 / frames,
+                            frames == 0 ? 0 : encodeNanos / 1e6 / frames,
+                            jobSlot.drainReplacedCount());
+
+                    statsStart = end;
+                    frames = 0;
+                    bytes = 0;
+                    encodeNanos = 0;
                 }
             }
 
         } catch (InterruptedException e) {
 
-            // close() ngắt luồng để dừng nhanh
             Thread.currentThread().interrupt();
 
         } catch (Throwable e) {
 
-            if (!stopping.get()) {
-
-                failed = true;
-
-                System.err.println(
-                        "[JAVA CAPTURE] Lỗi thu màn hình: " + describe(e));
-
-                emit("ERROR", null,
-                        "Lỗi thu màn hình bằng Java: " + describe(e));
-            }
+            fail(e);
 
         } finally {
 
             writer.dispose();
         }
+    }
 
-        if (failed) {
-            try {
-                exitListener.accept(1);
+    /**
+     * Một trong hai luồng bị lỗi: báo lỗi, dừng luồng còn lại và báo cho
+     * exitListener. Không làm gì nếu Agent đã chủ động dừng.
+     */
+    private void fail(Throwable e) {
 
-            } catch (RuntimeException e) {
+        if (stopping.getAndSet(true)) {
+            return;
+        }
 
-                System.err.println(
-                        "[JAVA CAPTURE] Lỗi xử lý kết thúc: " + describe(e));
-            }
+        System.err.println("[JAVA CAPTURE] Lỗi thu màn hình: " + describe(e));
+
+        emit("ERROR", null, "Lỗi thu màn hình bằng Java: " + describe(e));
+
+        jobSlot.close();
+
+        Thread capture = thread;
+
+        if (capture != null && capture != Thread.currentThread()) {
+            capture.interrupt();
+        }
+
+        try {
+            exitListener.accept(1);
+
+        } catch (RuntimeException ex) {
+
+            System.err.println(
+                    "[JAVA CAPTURE] Lỗi xử lý kết thúc: " + describe(ex));
         }
     }
 
@@ -336,9 +493,10 @@ public class JavaRobotCapture implements AutoCloseable {
                         RenderingHints.KEY_INTERPOLATION,
                         RenderingHints.VALUE_INTERPOLATION_BILINEAR);
 
+                // Ưu tiên tốc độ: độ trễ quan trọng hơn độ mịn khi thu nhỏ
                 g.setRenderingHint(
                         RenderingHints.KEY_RENDERING,
-                        RenderingHints.VALUE_RENDER_QUALITY);
+                        RenderingHints.VALUE_RENDER_SPEED);
             }
 
             g.drawImage(shot, 0, 0, width, height, null);
@@ -466,18 +624,30 @@ public class JavaRobotCapture implements AutoCloseable {
             return;
         }
 
-        Thread current = thread;
+        jobSlot.close();
 
-        if (current != null) {
+        Thread capture = thread;
+        Thread encode = encodeThread;
 
-            current.interrupt();
+        if (capture != null) {
+            capture.interrupt();
+        }
 
-            try {
-                current.join(STOP_TIMEOUT_MS);
+        if (encode != null) {
+            encode.interrupt();
+        }
 
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+        try {
+            if (capture != null) {
+                capture.join(STOP_TIMEOUT_MS);
             }
+
+            if (encode != null) {
+                encode.join(STOP_TIMEOUT_MS);
+            }
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
 
         System.out.println("[JAVA CAPTURE] Đã dừng thu màn hình.");

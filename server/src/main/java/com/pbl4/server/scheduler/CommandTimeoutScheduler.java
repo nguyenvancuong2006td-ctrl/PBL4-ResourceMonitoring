@@ -28,6 +28,11 @@ public class CommandTimeoutScheduler {
         this.remoteCommandService = remoteCommandService;
     }
 
+    // Dọn lệnh LIST_PROCESSES cũ mỗi 60 lần chạy (~10 phút).
+    private static final int PURGE_EVERY_RUNS = 60;
+
+    private int runCount = 0;
+
     @Scheduled(initialDelay = 10_000, fixedDelay = 10_000)
     public void expireStaleCommands() {
 
@@ -47,6 +52,28 @@ public class CommandTimeoutScheduler {
                     e.getMessage(),
                     e
             );
+        }
+
+        if (++runCount % PURGE_EVERY_RUNS == 0) {
+
+            try {
+                long purged =
+                        remoteCommandService.purgeOldProcessListCommands();
+
+                if (purged > 0) {
+                    logger.info(
+                            "Đã xóa {} lệnh LIST_PROCESSES cũ.",
+                            purged
+                    );
+                }
+
+            } catch (Exception e) {
+                logger.error(
+                        "Lỗi khi dọn lệnh LIST_PROCESSES cũ: {}",
+                        e.getMessage(),
+                        e
+                );
+            }
         }
     }
 }

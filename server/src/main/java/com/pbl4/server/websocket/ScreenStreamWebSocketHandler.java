@@ -25,16 +25,21 @@ import org.springframework.web.socket.handler.AbstractWebSocketHandler;
 import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Endpoint /ws/screen: nhận khung hình JPEG từ Agent và chuyển cho Admin.
@@ -77,10 +82,6 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
     // (tránh Agent thu màn hình vô thời hạn khi không ai xem).
     private static final long INITIAL_VIEWER_GRACE_SECONDS = 60;
 
-    // Viewer có quá nhiều dữ liệu đang chờ gửi thì bỏ khung hình mới
-    // (Viewer tự bắt kịp ở khung hình sau) thay vì ngắt kết nối.
-    private static final int SLOW_VIEWER_BUFFER_BYTES = 512 * 1024;
-
     // Hạn chót để một kết nối mới gửi AUTH
     private static final long AUTH_DEADLINE_SECONDS = 10;
 
@@ -95,10 +96,6 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
     // KeyboardEvent.code hợp lệ: chữ và số, tối đa 32 ký tự
     private static final java.util.regex.Pattern KEY_CODE_PATTERN =
             java.util.regex.Pattern.compile("[A-Za-z0-9]{1,32}");
-
-    // Agent có quá nhiều dữ liệu chờ gửi thì bỏ MOUSE_MOVE
-    // (phím và nút chuột vẫn được gửi để không bị kẹt phím)
-    private static final int SLOW_AGENT_BUFFER_BYTES = 64 * 1024;
 
     private static final int MAX_WHEEL_NOTCHES = 20;
 
@@ -125,6 +122,18 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
                 return t;
             });
 
+    // Luồng gửi dữ liệu tới từng Peer. Việc gửi (có thể bị chặn khi mạng của
+    // Peer chậm) KHÔNG được làm trên luồng đang nhận dữ liệu của Agent /
+    // Viewer, nếu không một Viewer chậm sẽ kéo chậm cả đường truyền từ Agent.
+    private final ExecutorService senders =
+            Executors.newCachedThreadPool(r -> {
+
+                Thread t = new Thread(r, "screen-ws-sender");
+                t.setDaemon(true);
+
+                return t;
+            });
+
     private static final class Peer {
 
         final WebSocketSession raw;
@@ -132,6 +141,18 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
 
         volatile String role;        // AGENT | VIEWER (null = chưa AUTH)
         volatile String sessionCode;
+
+        // Viewer: khung hình mới nhất đang chờ gửi. Khung đến sau ghi đè
+        // khung chưa kịp gửi, nên độ trễ không bao giờ tích lũy.
+        final AtomicReference<byte[]> pendingFrame = new AtomicReference<>();
+
+        // Agent: hàng đợi lệnh điều khiển theo đúng thứ tự. Các MOUSE_MOVE
+        // liên tiếp được gộp (chỉ giữ vị trí mới nhất).
+        final ArrayDeque<String> outbox = new ArrayDeque<>();
+        boolean outboxLastIsMove; // bảo vệ bởi khóa của outbox
+
+        // Đang có luồng gửi chạy cho Peer này
+        final AtomicBoolean draining = new AtomicBoolean(false);
 
         Peer(WebSocketSession raw) {
             this.raw = raw;
@@ -182,6 +203,7 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
     @PreDestroy
     public void shutdownTimer() {
         timer.shutdownNow();
+        senders.shutdownNow();
     }
 
     // ==================================================================
@@ -209,6 +231,10 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
             WebSocketSession session, CloseStatus status) {
 
         Peer peer = peers.remove(session.getId());
+
+        if (peer != null) {
+            clearPending(peer);
+        }
 
         if (peer == null || !peer.authenticated()) {
             return;
@@ -385,22 +411,11 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
 
         room.lastFrame = frame;
 
+        // Không gửi trực tiếp ở đây: chỉ đặt vào hộp thư của từng Viewer.
+        // Viewer nào chậm thì tự bỏ khung cũ, không làm chậm Agent hay
+        // các Viewer khác.
         for (Peer viewer : room.viewers) {
-
-            // Viewer chậm: bỏ khung hình này, không ngắt kết nối
-            if (viewer.sender.getBufferSize() > SLOW_VIEWER_BUFFER_BYTES) {
-                continue;
-            }
-
-            try {
-                viewer.sender.sendMessage(new BinaryMessage(frame));
-
-            } catch (Exception e) {
-
-                // Viewer đã chết hoặc quá giới hạn: ngắt riêng Viewer đó
-                room.viewers.remove(viewer);
-                closeQuietly(viewer, CloseStatus.SESSION_NOT_RELIABLE);
-            }
+            offerFrame(viewer, frame);
         }
     }
 
@@ -622,12 +637,6 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
                 return;
             }
 
-            if ("MOUSE_MOVE".equals(event)
-                    && agent.sender.getBufferSize()
-                            > SLOW_AGENT_BUFFER_BYTES) {
-                return;
-            }
-
             ObjectNode out = objectMapper.createObjectNode();
             out.put("type", "INPUT");
             out.put("event", event);
@@ -668,7 +677,7 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
                     // RELEASE_ALL: không có tham số
             }
 
-            sendText(agent, out.toString());
+            enqueueToAgent(agent, out.toString(), "MOUSE_MOVE".equals(event));
 
         } catch (Exception e) {
             // JSON lỗi: bỏ qua
@@ -690,7 +699,7 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
         out.put("type", "INPUT");
         out.put("event", "RELEASE_ALL");
 
-        sendText(agent, out.toString());
+        enqueueToAgent(agent, out.toString(), false);
     }
 
     private static double clamp01(double value) {
@@ -714,12 +723,145 @@ public class ScreenStreamWebSocketHandler extends AbstractWebSocketHandler {
             return;
         }
 
-        try {
-            viewer.sender.sendMessage(new BinaryMessage(frame));
-
-        } catch (Exception e) {
-            // Kết nối đã hỏng: afterConnectionClosed sẽ dọn dẹp
+        // Chỉ đặt nếu chưa có khung nào mới hơn đang chờ: khung cũ không
+        // bao giờ được ghi đè lên khung mới
+        if (viewer.pendingFrame.compareAndSet(null, frame)) {
+            scheduleDrain(viewer);
         }
+    }
+
+    // ==================================================================
+    // GỬI KHÔNG CHẶN: hộp thư "khung mới nhất" và hàng đợi lệnh gộp
+    // ==================================================================
+
+    private void offerFrame(Peer viewer, byte[] frame) {
+
+        viewer.pendingFrame.set(frame);
+
+        scheduleDrain(viewer);
+    }
+
+    /**
+     * Xếp lệnh điều khiển vào hàng đợi của Agent. Giữ nguyên thứ tự các
+     * lệnh, riêng các MOUSE_MOVE liên tiếp chưa kịp gửi được gộp thành một
+     * (vị trí mới nhất), nên mạng chậm cũng không bị "trễ dây chuyền" và vị
+     * trí cuối cùng của chuột luôn được gửi đi.
+     */
+    private void enqueueToAgent(Peer agent, String json, boolean isMove) {
+
+        synchronized (agent.outbox) {
+
+            if (isMove
+                    && agent.outboxLastIsMove
+                    && !agent.outbox.isEmpty()) {
+
+                agent.outbox.pollLast();
+            }
+
+            agent.outbox.addLast(json);
+            agent.outboxLastIsMove = isMove;
+        }
+
+        scheduleDrain(agent);
+    }
+
+    private String pollOutbox(Peer peer) {
+
+        synchronized (peer.outbox) {
+            return peer.outbox.pollFirst();
+        }
+    }
+
+    private boolean hasOutbox(Peer peer) {
+
+        synchronized (peer.outbox) {
+            return !peer.outbox.isEmpty();
+        }
+    }
+
+    private void clearPending(Peer peer) {
+
+        peer.pendingFrame.set(null);
+
+        synchronized (peer.outbox) {
+            peer.outbox.clear();
+        }
+    }
+
+    private void scheduleDrain(Peer peer) {
+
+        if (!peer.draining.compareAndSet(false, true)) {
+            return; // luồng gửi đang chạy sẽ tự lấy dữ liệu mới
+        }
+
+        try {
+            senders.execute(() -> drain(peer));
+
+        } catch (RejectedExecutionException e) {
+            peer.draining.set(false); // Server đang tắt
+        }
+    }
+
+    /**
+     * Gửi mọi thứ đang chờ của Peer: khung hình mới nhất, rồi lệnh điều
+     * khiển theo thứ tự. Chạy trên luồng riêng nên có bị chặn vì mạng chậm
+     * cũng chỉ ảnh hưởng đúng Peer này.
+     */
+    private void drain(Peer peer) {
+
+        try {
+            while (peer.raw.isOpen()) {
+
+                byte[] frame = peer.pendingFrame.getAndSet(null);
+
+                String text = frame == null ? pollOutbox(peer) : null;
+
+                if (frame == null && text == null) {
+                    break;
+                }
+
+                try {
+                    if (frame != null) {
+                        peer.sender.sendMessage(new BinaryMessage(frame));
+                    } else {
+                        peer.sender.sendMessage(new TextMessage(text));
+                    }
+
+                } catch (Exception e) {
+
+                    // Peer đã chết hoặc quá giới hạn gửi: ngắt riêng Peer đó
+                    onSendFailure(peer);
+                    return;
+                }
+            }
+
+        } finally {
+
+            peer.draining.set(false);
+
+            // Có dữ liệu đến đúng lúc vừa thoát vòng lặp: gửi tiếp
+            if (peer.raw.isOpen()
+                    && (peer.pendingFrame.get() != null || hasOutbox(peer))) {
+
+                scheduleDrain(peer);
+            }
+        }
+    }
+
+    private void onSendFailure(Peer peer) {
+
+        clearPending(peer);
+
+        if ("VIEWER".equals(peer.role) && peer.sessionCode != null) {
+
+            Room room = rooms.get(peer.sessionCode);
+
+            if (room != null) {
+                room.viewers.remove(peer);
+            }
+        }
+
+        closeQuietly(peer, CloseStatus.SESSION_NOT_RELIABLE);
     }
 
     /**

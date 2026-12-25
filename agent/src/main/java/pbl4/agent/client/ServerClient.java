@@ -71,6 +71,21 @@ public class ServerClient {
 
     private volatile CredentialRejectedListener credentialRejectedListener;
 
+    // ==========================================
+    // CHU KỲ DO SERVER CẤU HÌNH
+    // Giá trị mặc định dùng cho tới khi nhận được heartbeat đầu tiên,
+    // và khi Server cũ không gửi header.
+    // ==========================================
+    private static final int DEFAULT_COLLECTION_INTERVAL_SECONDS = 10;
+    private static final int DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 5;
+    private static final int MAX_COLLECTION_INTERVAL_SECONDS = 3600;
+    private static final int MAX_HEARTBEAT_INTERVAL_SECONDS = 600;
+
+    private volatile int collectionIntervalSeconds =
+            DEFAULT_COLLECTION_INTERVAL_SECONDS;
+    private volatile int heartbeatIntervalSeconds =
+            DEFAULT_HEARTBEAT_INTERVAL_SECONDS;
+
     public ServerClient(AgentConfig config) {
 
         if (config == null) {
@@ -102,7 +117,11 @@ public class ServerClient {
 
         this.config = config;
 
+        // Ép HTTP/1.1: HttpClient mặc định thử nâng cấp lên HTTP/2 (h2c) trên
+        // kết nối không mã hóa; với Tomcat/Spring Boot mặc định, các request
+        // POST có thân lớn (danh sách tiến trình) có thể bị ngắt giữa chừng.
         this.httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(CONNECT_TIMEOUT)
                 .build();
 
@@ -231,6 +250,78 @@ public class ServerClient {
     }
 
     // ==========================================
+    // CHU KỲ HIỆN TẠI (theo cấu hình của Server)
+    // ==========================================
+    public int getCollectionIntervalSeconds() {
+        return collectionIntervalSeconds;
+    }
+
+    public int getHeartbeatIntervalSeconds() {
+        return heartbeatIntervalSeconds;
+    }
+
+    /**
+     * Đọc chu kỳ Server gửi kèm trong phản hồi heartbeat.
+     * Giá trị thiếu hoặc không hợp lệ thì giữ nguyên giá trị hiện tại.
+     */
+    private void applyServerIntervals(HttpResponse<?> response) {
+
+        int collection = readIntervalHeader(
+                response,
+                "X-Collection-Interval-Seconds",
+                MAX_COLLECTION_INTERVAL_SECONDS
+        );
+
+        if (collection > 0 && collection != collectionIntervalSeconds) {
+            System.out.println(
+                    "[AGENT] Chu kỳ thu thập dữ liệu: "
+                            + collectionIntervalSeconds + "s -> "
+                            + collection + "s"
+            );
+            collectionIntervalSeconds = collection;
+        }
+
+        int heartbeat = readIntervalHeader(
+                response,
+                "X-Heartbeat-Interval-Seconds",
+                MAX_HEARTBEAT_INTERVAL_SECONDS
+        );
+
+        if (heartbeat > 0 && heartbeat != heartbeatIntervalSeconds) {
+            System.out.println(
+                    "[AGENT] Chu kỳ Heartbeat: "
+                            + heartbeatIntervalSeconds + "s -> "
+                            + heartbeat + "s"
+            );
+            heartbeatIntervalSeconds = heartbeat;
+        }
+    }
+
+    // Trả về -1 nếu header thiếu hoặc nằm ngoài khoảng cho phép.
+    private int readIntervalHeader(
+            HttpResponse<?> response,
+            String headerName,
+            int max) {
+
+        try {
+            String raw = response.headers()
+                    .firstValue(headerName)
+                    .orElse(null);
+
+            if (raw == null || raw.isBlank()) {
+                return -1;
+            }
+
+            int value = Integer.parseInt(raw.trim());
+
+            return (value >= 1 && value <= max) ? value : -1;
+
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    // ==========================================
     // SEND HEARTBEAT
     // ==========================================
 
@@ -269,6 +360,8 @@ public class ServerClient {
 
                 return false;
             }
+
+            applyServerIntervals(response);
 
             return true;
 
@@ -463,11 +556,14 @@ public class ServerClient {
                 );
             }
 
-            System.out.println(
-                    "[REMOTE] Đã nhận "
-                            + commands.size()
-                            + " lệnh từ Server."
-            );
+            // Polling mỗi giây: chỉ ghi log khi thực sự có lệnh.
+            if (!commands.isEmpty()) {
+                System.out.println(
+                        "[REMOTE] Đã nhận "
+                                + commands.size()
+                                + " lệnh từ Server."
+                );
+            }
 
             return commands;
 
@@ -576,6 +672,38 @@ public class ServerClient {
     }
 
     // ==========================================
+    // UPLOAD PROCESS LIST (lệnh LIST_PROCESSES)
+    // ==========================================
+
+    /**
+     * Gửi danh sách tiến trình đầy đủ (JSON mảng) cho lệnh LIST_PROCESSES.
+     * Server giữ tạm trong bộ nhớ vài phút, không lưu vào DB.
+     */
+    public boolean uploadProcessList(Long commandId, String json) {
+
+        if (!isValidCommandId(commandId)
+                || json == null
+                || json.isBlank()) {
+
+            return false;
+        }
+
+        String url = buildUrl(
+                "/api/remote/commands/agent/"
+                        + config.getAgentId()
+                        + "/"
+                        + commandId
+                        + "/processes"
+        );
+
+        return sendAgentPost(
+                url,
+                json,
+                "Gửi danh sách tiến trình"
+        );
+    }
+
+    // ==========================================
     // VALIDATE COMMAND ID
     // ==========================================
 
@@ -627,11 +755,23 @@ public class ServerClient {
             trackAuthStatus(response.statusCode());
 
             if (!isSuccessful(response.statusCode())) {
+
+                // Ghi rõ lý do Server từ chối (message trong body) để
+                // biết ngay vì sao không gửi được, thay vì chỉ thấy mã HTTP.
+                String body = response.body();
+
+                if (body != null && body.length() > 300) {
+                    body = body.substring(0, 300) + "…";
+                }
+
                 System.err.println(
                         "[REMOTE] "
                                 + operation
                                 + " thất bại. HTTP "
                                 + response.statusCode()
+                                + (body == null || body.isBlank()
+                                ? ""
+                                : ". Phản hồi: " + body)
                 );
 
                 return false;

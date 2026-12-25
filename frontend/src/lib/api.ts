@@ -1,5 +1,3 @@
-// src/lib/api.ts
-
 export interface SessionData {
   username?: string;
   name?: string;
@@ -15,7 +13,6 @@ const RAW_API_BASE_URL =
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_URL ||
   'http://localhost:8080/api';
 
-// Chuẩn hóa URL, loại bỏ dấu / thừa ở cuối.
 export const API_BASE_URL: string = RAW_API_BASE_URL.trim().replace(/\/+$/, '');
 // ==========================================
 // PHIÊN ĐĂNG NHẬP
@@ -1364,4 +1361,57 @@ export function updateSystemConfig(payload: UpdateSystemConfigPayload): Promise<
     method: 'PUT',
     body: JSON.stringify(payload),
   });
+}
+
+// ==========================================
+// 13. DANH SÁCH TIẾN TRÌNH TRỰC TIẾP (LIST_PROCESSES)
+// Agent trả TOÀN BỘ tiến trình hiện tại theo yêu cầu,
+// không lấy từ ảnh chụp giám sát định kỳ.
+// Khớp với RemoteCommandController (Backend N1)
+// ==========================================
+
+export interface LiveProcess {
+  pid: number;
+  parentPid: number;
+  name: string;
+  user: string | null;
+  state: string;
+  cpuUsage: number;
+  /** Bộ nhớ RAM thực dùng, đơn vị byte. */
+  memoryUsage: number;
+  threads: number;
+  /** Thời điểm khởi động, epoch milliseconds. */
+  startTime: number;
+  commandLine: string;
+}
+
+/**
+ * POST /api/remote/commands (commandType = LIST_PROCESSES)
+ * Yêu cầu Agent gửi danh sách tiến trình đầy đủ.
+ */
+export function requestProcessList(
+  clientId: string
+): Promise<CreateRemoteCommandResponse> {
+  return request(
+    '/remote/commands',
+    'Không thể yêu cầu danh sách tiến trình.',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        clientId,
+        commandType: 'LIST_PROCESSES',
+      }),
+    }
+  );
+}
+
+/**
+ * GET /api/remote/commands/{commandId}/processes
+ * Lấy danh sách tiến trình của lệnh LIST_PROCESSES đã COMPLETED.
+ */
+export function getProcessList(commandId: number): Promise<LiveProcess[]> {
+  return request(
+    `/remote/commands/${encodeURIComponent(String(commandId))}/processes`,
+    'Không thể tải danh sách tiến trình.'
+  );
 }

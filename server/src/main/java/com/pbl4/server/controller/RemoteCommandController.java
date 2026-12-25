@@ -12,11 +12,13 @@ import com.pbl4.server.enums.CommandType;
 import com.pbl4.server.model.Account;
 import com.pbl4.server.model.RemoteCommand;
 import com.pbl4.server.repository.AccountRepository;
+import com.pbl4.server.service.ProcessListCache;
 import com.pbl4.server.service.RemoteCommandService;
 
 import jakarta.validation.Valid;
 
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
@@ -34,15 +36,21 @@ public class RemoteCommandController {
     private final RemoteCommandService remoteCommandService;
     private final AccountRepository accountRepository;
     private final ObjectMapper objectMapper;
+    private final ProcessListCache processListCache;
+
+    // Giới hạn kích thước danh sách tiến trình Agent gửi lên (ký tự).
+    private static final int MAX_PROCESS_LIST_CHARS = 5_000_000;
 
     public RemoteCommandController(
             RemoteCommandService remoteCommandService,
             AccountRepository accountRepository,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            ProcessListCache processListCache) {
 
         this.remoteCommandService = remoteCommandService;
         this.accountRepository = accountRepository;
         this.objectMapper = objectMapper;
+        this.processListCache = processListCache;
     }
 
     /**
@@ -475,6 +483,124 @@ public class RemoteCommandController {
     }
 
     /**
+     * Agent gửi danh sách tiến trình đầy đủ cho lệnh LIST_PROCESSES.
+     * Dữ liệu chỉ được giữ tạm trong bộ nhớ (ProcessListCache).
+     */
+    @PostMapping("/agent/{agentId}/{commandId}/processes")
+    public ResponseEntity<?> uploadProcessList(
+            @PathVariable String agentId,
+            @PathVariable Long commandId,
+            @RequestHeader("X-Agent-Credential") String credential,
+            @RequestBody String body) {
+
+        try {
+            remoteCommandService
+                    .getRunningListProcessesCommandForAgent(
+                            agentId,
+                            credential,
+                            commandId
+                    );
+
+            if (body == null || body.isBlank()) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of(
+                                "message",
+                                "Danh sách tiến trình trống."
+                        ));
+            }
+
+            if (body.length() > MAX_PROCESS_LIST_CHARS) {
+                return ResponseEntity.status(
+                        413
+                ).body(Map.of(
+                        "message",
+                        "Danh sách tiến trình quá lớn."
+                ));
+            }
+
+            JsonNode root = objectMapper.readTree(body);
+
+            if (root == null || !root.isArray()) {
+                return ResponseEntity.badRequest()
+                        .body(Map.of(
+                                "message",
+                                "Danh sách tiến trình phải là mảng JSON."
+                        ));
+            }
+
+            processListCache.put(commandId, body);
+
+            return ResponseEntity.ok(Map.of(
+                    "commandId", commandId,
+                    "count", root.size(),
+                    "message", "Đã nhận danh sách tiến trình."
+            ));
+
+        } catch (JacksonException e) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of(
+                            "message",
+                            "Danh sách tiến trình không phải JSON hợp lệ."
+                    ));
+
+        } catch (SecurityException e) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of(
+                            "message",
+                            "Agent credential không hợp lệ."
+                    ));
+
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of(
+                            "message",
+                            safeMessage(e)
+                    ));
+
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of(
+                            "message",
+                            safeMessage(e)
+                    ));
+
+        } catch (Exception e) {
+            e.printStackTrace();
+
+            return ResponseEntity.status(
+                    HttpStatus.INTERNAL_SERVER_ERROR
+            ).body(Map.of(
+                    "message",
+                    "Không thể lưu danh sách tiến trình."
+            ));
+        }
+    }
+
+    /**
+     * Giao diện lấy danh sách tiến trình của một lệnh LIST_PROCESSES
+     * đã COMPLETED. Dữ liệu hết hạn sau vài phút.
+     */
+    @GetMapping("/{commandId}/processes")
+    @PreAuthorize("hasAuthority('REMOTE_COMMAND')")
+    public ResponseEntity<?> getProcessList(
+            @PathVariable Long commandId) {
+
+        String json = processListCache.get(commandId);
+
+        if (json == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of(
+                            "message",
+                            "Danh sách tiến trình chưa sẵn sàng hoặc đã hết hạn."
+                    ));
+        }
+
+        return ResponseEntity.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(json);
+    }
+
+    /**
      * Chuyển RemoteCommand thành dữ liệu an toàn cho API.
      * Không trả trực tiếp entity Account hoặc Role.
      */
@@ -528,7 +654,7 @@ public class RemoteCommandController {
      * không lưu nguyên dữ liệu client gửi lên.
      *
      *  - KILL_PROCESS      : bắt buộc có pid là số nguyên > 0.
-     *  - SHUTDOWN, RESTART : không dùng tham số, bỏ qua parameters.
+     *  - SHUTDOWN, RESTART, LIST_PROCESSES : không dùng tham số, bỏ qua parameters.
      *
      * @throws IllegalArgumentException nếu parameters không hợp lệ
      */
@@ -575,6 +701,7 @@ public class RemoteCommandController {
 
             case SHUTDOWN:
             case RESTART:
+            case LIST_PROCESSES:
                 return null;
 
             default:

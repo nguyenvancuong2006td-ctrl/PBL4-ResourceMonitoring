@@ -12,7 +12,7 @@ import java.nio.file.Paths;
  *   3. Giá trị mặc định
  *
  * Biến / property hỗ trợ:
- *   agent.screen.fps        / AGENT_SCREEN_FPS        : số khung hình tối đa mỗi giây (mặc định 8)
+ *   agent.screen.fps        / AGENT_SCREEN_FPS        : số khung hình tối đa mỗi giây (mặc định 30)
  *   agent.screen.max-width  / AGENT_SCREEN_MAX_WIDTH  : chiều rộng tối đa, 0 = không thu nhỏ (mặc định 1280)
  *   agent.screen.quality    / AGENT_SCREEN_QUALITY    : chất lượng JPEG 1-100 (mặc định 60)
  *   agent.screen.backend    / AGENT_SCREEN_BACKEND    : auto | java | portal | x11 | test (mặc định auto)
@@ -79,7 +79,7 @@ public final class ScreenCaptureSettings {
      */
     public static ScreenCaptureSettings load() {
 
-        int fps = readInt("agent.screen.fps", "AGENT_SCREEN_FPS", 8);
+        int fps = readInt("agent.screen.fps", "AGENT_SCREEN_FPS", 30);
 
         int maxWidth = readInt(
                 "agent.screen.max-width",

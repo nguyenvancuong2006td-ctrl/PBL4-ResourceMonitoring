@@ -58,17 +58,31 @@ export default function RemoteDesktopPage() {
   const [loadingClients, setLoadingClients] = useState(true);
   const [pageError, setPageError] = useState('');
   const [streamError, setStreamError] = useState('');
-  const [lastFrameUrl, setLastFrameUrl] = useState('');
+  const [hasFrame, setHasFrame] = useState(false);
   const [frameCount, setFrameCount] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
 
   const socketRef = useRef<WebSocket | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const imageRef = useRef<HTMLImageElement | null>(null);
-  const frameUrlRef = useRef('');
-  const lastMouseMoveAtRef = useRef(0);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sessionRef = useRef<ScreenSharingSession | null>(null);
+
+  // --- Hiển thị khung hình: KHÔNG đi qua state của React ---
+  // Mỗi khung JPEG được giải mã bằng createImageBitmap rồi vẽ thẳng lên canvas.
+  // Khung nào đến khi đang giải mã khung trước thì chỉ giữ khung MỚI NHẤT.
+  const pendingBlobRef = useRef<Blob | null>(null);
+  const decodingRef = useRef(false);
+  const lastBlobRef = useRef<Blob | null>(null);
+  const frameCounterRef = useRef(0);
+  const hasFrameRef = useRef(false);
+
+  // --- Điều khiển ---
+  const pendingPointRef = useRef<{ x: number; y: number } | null>(null);
+  const moveRafRef = useRef(0);
+  const wheelAccRef = useRef(0);
+  const canControlRef = useRef(false);
+  const mouseEnabledRef = useRef(true);
 
   const darkCard = isDark ? 'bg-[#0b1220] border-slate-800' : 'bg-white border-slate-200';
   const muted = isDark ? 'text-slate-400' : 'text-slate-500';
@@ -84,6 +98,22 @@ export default function RemoteDesktopPage() {
     sessionRef.current = session;
   }, [session]);
 
+  useEffect(() => {
+    canControlRef.current = canControl;
+  }, [canControl]);
+
+  useEffect(() => {
+    mouseEnabledRef.current = mouseEnabled;
+  }, [mouseEnabled]);
+
+  // Cập nhật bộ đếm khung hình 2 lần/giây (không render lại trang theo từng khung)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setFrameCount((current) => (current === frameCounterRef.current ? current : frameCounterRef.current));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const closeSocket = useCallback(() => {
     const socket = socketRef.current;
     socketRef.current = null;
@@ -91,10 +121,49 @@ export default function RemoteDesktopPage() {
   }, []);
 
   const clearFrame = useCallback(() => {
-    if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
-    frameUrlRef.current = '';
-    setLastFrameUrl('');
+    pendingBlobRef.current = null;
+    lastBlobRef.current = null;
+    frameCounterRef.current = 0;
+    hasFrameRef.current = false;
+    const canvas = canvasRef.current;
+    canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    setHasFrame(false);
     setFrameCount(0);
+  }, []);
+
+  // Giải mã và vẽ khung hình mới nhất lên canvas.
+  const drawLatestFrame = useCallback(async () => {
+    if (decodingRef.current) return;
+    decodingRef.current = true;
+    try {
+      while (pendingBlobRef.current) {
+        const blob = pendingBlobRef.current;
+        pendingBlobRef.current = null;
+        let bitmap: ImageBitmap;
+        try {
+          bitmap = await createImageBitmap(blob);
+        } catch {
+          continue; // khung lỗi: bỏ qua, lấy khung kế tiếp
+        }
+        const canvas = canvasRef.current;
+        if (canvas) {
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          canvas.getContext('2d', { alpha: false })?.drawImage(bitmap, 0, 0);
+        }
+        bitmap.close();
+        lastBlobRef.current = blob;
+        frameCounterRef.current += 1;
+        if (!hasFrameRef.current) {
+          hasFrameRef.current = true;
+          setHasFrame(true);
+        }
+      }
+    } finally {
+      decodingRef.current = false;
+    }
   }, []);
 
   const loadClients = useCallback(async () => {
@@ -184,11 +253,9 @@ socket.onopen = () => {
 
     socket.onmessage = (event: MessageEvent) => {
       if (event.data instanceof Blob) {
-        const nextUrl = URL.createObjectURL(event.data);
-        if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
-        frameUrlRef.current = nextUrl;
-        setLastFrameUrl(nextUrl);
-        setFrameCount((count) => count + 1);
+        // Chỉ giữ khung mới nhất; khung cũ chưa kịp vẽ sẽ bị bỏ (không tích luỹ độ trễ)
+        pendingBlobRef.current = event.data;
+        void drawLatestFrame();
         return;
       }
 
@@ -253,7 +320,7 @@ socket.onclose = (event) => {
     setConnectionState((current) => current === 'error' ? current : 'idle');
   }
 };
-  }, [clearFrame, closeSocket]);
+  }, [clearFrame, closeSocket, drawLatestFrame]);
 
   useEffect(() => {
     void loadClients();
@@ -289,7 +356,8 @@ socket.onclose = (event) => {
     return () => {
       const socket = socketRef.current;
       if (socket && socket.readyState <= WebSocket.OPEN) socket.close(1000, 'Page unmounted');
-      if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
+      if (moveRafRef.current) window.cancelAnimationFrame(moveRafRef.current);
+      pendingBlobRef.current = null;
     };
   }, []);
 
@@ -324,62 +392,104 @@ socket.onclose = (event) => {
     }
   };
 
+  // Ổn định (không đổi theo mỗi lần render) để các handler luôn dùng bản mới nhất
   const sendInput = useCallback((payload: Record<string, unknown>) => {
     const socket = socketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN || !canControl) return;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !canControlRef.current) return;
     socket.send(JSON.stringify({ type: 'INPUT', ...payload }));
-  }, [canControl]);
+  }, []);
 
+  /**
+   * Đổi toạ độ chuột trên trang sang toạ độ chuẩn hoá 0..1 của KHUNG HÌNH.
+   * Canvas dùng object-contain nên phải trừ phần viền đen (letterbox);
+   * tính theo kích thước thật của canvas đang hiển thị nên đúng ở mọi cỡ
+   * khung xem, kể cả toàn màn hình và khi ảnh nhỏ/lớn hơn khung.
+   */
   const getPoint = (clientX: number, clientY: number) => {
-    const bounds = viewportRef.current?.getBoundingClientRect();
-    const image = imageRef.current;
-    if (!bounds) return { x: 0, y: 0 };
-    if (!image?.naturalWidth || !image?.naturalHeight) {
-      return {
-        x: Math.max(0, Math.min(1, (clientX - bounds.left) / bounds.width)),
-        y: Math.max(0, Math.min(1, (clientY - bounds.top) / bounds.height)),
-      };
-    }
-    const scale = Math.min(bounds.width / image.naturalWidth, bounds.height / image.naturalHeight);
-    const width = image.naturalWidth * scale;
-    const height = image.naturalHeight * scale;
-    const left = bounds.left + (bounds.width - width) / 2;
-    const top = bounds.top + (bounds.height - height) / 2;
+    const canvas = canvasRef.current;
+    if (!canvas || !canvas.width || !canvas.height) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+    const width = canvas.width * scale;
+    const height = canvas.height * scale;
+    const left = rect.left + (rect.width - width) / 2;
+    const top = rect.top + (rect.height - height) / 2;
+    const rawX = (clientX - left) / width;
+    const rawY = (clientY - top) / height;
     return {
-      x: Math.max(0, Math.min(1, (clientX - left) / width)),
-      y: Math.max(0, Math.min(1, (clientY - top) / height)),
+      x: Math.max(0, Math.min(1, rawX)),
+      y: Math.max(0, Math.min(1, rawY)),
+      inside: rawX >= 0 && rawX <= 1 && rawY >= 0 && rawY <= 1,
     };
   };
 
-  const handleMouseMove = (event: React.MouseEvent<HTMLDivElement>) => {
+  const cancelPendingMove = () => {
+    if (moveRafRef.current) window.cancelAnimationFrame(moveRafRef.current);
+    moveRafRef.current = 0;
+    pendingPointRef.current = null;
+  };
+
+  // Gộp di chuyển chuột theo từng khung hình của trình duyệt (~60 lần/giây),
+  // luôn gửi vị trí CUỐI CÙNG nên không bị mất điểm dừng như khi dùng throttle.
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!mouseEnabled || !canControl) return;
-    const now = Date.now();
-    if (now - lastMouseMoveAtRef.current < 25) return;
-    lastMouseMoveAtRef.current = now;
     const point = getPoint(event.clientX, event.clientY);
-    sendInput({ event: 'MOUSE_MOVE', ...point });
+    if (!point) return;
+    pendingPointRef.current = { x: point.x, y: point.y };
+    if (moveRafRef.current) return;
+    moveRafRef.current = window.requestAnimationFrame(() => {
+      moveRafRef.current = 0;
+      const next = pendingPointRef.current;
+      pendingPointRef.current = null;
+      if (next) sendInput({ event: 'MOUSE_MOVE', ...next });
+    });
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!mouseEnabled || !canControl) return;
     event.preventDefault();
     event.currentTarget.focus();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
     const point = getPoint(event.clientX, event.clientY);
-    sendInput({ event: 'MOUSE_DOWN', ...point, button: event.button });
+    if (!point || !point.inside) return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    // Điểm bấm đã mang toạ độ mới nhất: bỏ điểm di chuyển cũ đang chờ để không kéo chuột lùi lại
+    cancelPendingMove();
+    sendInput({ event: 'MOUSE_DOWN', x: point.x, y: point.y, button: event.button });
   };
 
   const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!mouseEnabled || !canControl) return;
     const point = getPoint(event.clientX, event.clientY);
-    sendInput({ event: 'MOUSE_UP', ...point, button: event.button });
+    if (!point) return;
+    cancelPendingMove();
+    sendInput({ event: 'MOUSE_UP', x: point.x, y: point.y, button: event.button });
   };
 
-  const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
-    if (!mouseEnabled || !canControl) return;
+  // Cuộn: gom các nấc nhỏ của touchpad lại (trước đây làm tròn về 0 nên không cuộn được)
+  const handleWheelNative = useCallback((event: WheelEvent) => {
+    if (!canControlRef.current) return;
     event.preventDefault();
-    sendInput({ event: 'MOUSE_WHEEL', delta: Math.max(-20, Math.min(20, Math.round(event.deltaY / 100))) });
-  };
+    const unit = event.deltaMode === 1 ? 100 / 3 : event.deltaMode === 2 ? 100 * 10 : 1;
+    wheelAccRef.current += event.deltaY * unit;
+    const notches = Math.trunc(wheelAccRef.current / 100);
+    if (notches === 0) return;
+    wheelAccRef.current -= notches * 100;
+    sendInput({ event: 'MOUSE_WHEEL', delta: Math.max(-20, Math.min(20, notches)) });
+  }, [sendInput]);
+
+  // React gắn onWheel ở chế độ passive nên preventDefault không có tác dụng
+  // (trang bị cuộn theo). Gắn trực tiếp với passive:false.
+  useEffect(() => {
+    const element = viewportRef.current;
+    if (!element) return;
+    const listener = (event: WheelEvent) => {
+      if (!mouseEnabledRef.current) return;
+      handleWheelNative(event);
+    };
+    element.addEventListener('wheel', listener, { passive: false });
+    return () => element.removeEventListener('wheel', listener);
+  }, [handleWheelNative]);
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!keyboardEnabled || !canControl || event.repeat) return;
@@ -391,6 +501,7 @@ socket.onclose = (event) => {
 
   const handleKeyUp = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!keyboardEnabled || !canControl) return;
+    event.preventDefault();
     sendInput({ event: 'KEY_UP', code: event.code });
   };
 
@@ -405,11 +516,14 @@ socket.onclose = (event) => {
   };
 
   const handleScreenshot = () => {
-    if (!lastFrameUrl) return;
+    const blob = lastBlobRef.current;
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = lastFrameUrl;
+    link.href = url;
     link.download = `screen-${session?.clientId || 'client'}-${Date.now()}.jpg`;
     link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const toggleFullscreen = () => {
@@ -522,15 +636,14 @@ socket.onclose = (event) => {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <span className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${subtlePanel} ${muted}`}>{controlState === 'ready' ? 'Điều khiển sẵn sàng' : controlState === 'unsupported' ? 'Chỉ xem' : 'Đang kiểm tra điều khiển'}</span>
-              <button onClick={handleScreenshot} disabled={!lastFrameUrl} className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold ${subtlePanel} ${mainText} disabled:cursor-not-allowed disabled:opacity-40`}><Camera className="h-3.5 w-3.5" /> Chụp ảnh</button>
+              <button onClick={handleScreenshot} disabled={!hasFrame} className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold ${subtlePanel} ${mainText} disabled:cursor-not-allowed disabled:opacity-40`}><Camera className="h-3.5 w-3.5" /> Chụp ảnh</button>
               <button onClick={toggleFullscreen} className={`rounded-lg border p-2 ${subtlePanel} ${mainText}`} title="Toàn màn hình"><Expand className="h-4 w-4" /></button>
             </div>
           </div>
 
-          <div ref={viewportRef} tabIndex={0} onMouseMove={handleMouseMove} onPointerDown={handlePointerDown} onPointerUp={handlePointerUp} onWheel={handleWheel} onKeyDown={handleKeyDown} onKeyUp={handleKeyUp} onBlur={handleReleaseAll} onContextMenu={(event) => event.preventDefault()} className={`relative flex h-[420px] w-full items-center justify-center overflow-hidden outline-none focus:ring-2 focus:ring-inset focus:ring-cyan-500/50 sm:h-[540px] xl:h-[min(66vh,720px)] ${isDark ? 'bg-[#030712]' : 'bg-slate-950'} ${canControl && mouseEnabled ? 'cursor-crosshair' : 'cursor-default'} ${isFullscreen ? 'h-screen' : ''}`}>
-            {lastFrameUrl ? (
-              <img ref={imageRef} src={lastFrameUrl} alt={`Màn hình ${selectedClient?.hostname || selectedClientId}`} draggable={false} className="pointer-events-none max-h-full max-w-full select-none object-contain" />
-            ) : (
+          <div ref={viewportRef} tabIndex={0} onPointerMove={handlePointerMove} onPointerDown={handlePointerDown} onPointerUp={handlePointerUp} onKeyDown={handleKeyDown} onKeyUp={handleKeyUp} onBlur={handleReleaseAll} onContextMenu={(event) => event.preventDefault()} className={`relative flex h-[420px] w-full items-center justify-center overflow-hidden outline-none focus:ring-2 focus:ring-inset focus:ring-cyan-500/50 sm:h-[540px] xl:h-[min(66vh,720px)] ${isDark ? 'bg-[#030712]' : 'bg-slate-950'} cursor-default ${isFullscreen ? 'h-screen' : ''}`}>
+            <canvas ref={canvasRef} aria-label={`Màn hình ${selectedClient?.hostname || selectedClientId}`} className={`pointer-events-none h-full w-full select-none object-contain ${hasFrame ? '' : 'hidden'}`} />
+            {!hasFrame && (
               <div className="mx-auto flex max-w-md flex-col items-center px-6 text-center">
                 {connectionState === 'starting' || connectionState === 'connecting' ? <Loader2 className="h-12 w-12 animate-spin text-cyan-400" /> : connectionState === 'error' ? <XCircle className="h-12 w-12 text-rose-400" /> : <div className="rounded-2xl border border-slate-700 bg-slate-900 p-5"><Monitor className="h-10 w-10 text-slate-500" /></div>}
                 <h3 className="mt-5 text-base font-semibold text-slate-200">{connectionState === 'starting' ? 'Đang gửi yêu cầu đến Agent' : connectionState === 'connecting' ? 'Đang kết nối luồng màn hình' : connectionState === 'error' ? 'Không thể kết nối luồng màn hình' : isSessionActive ? 'Đang chờ khung hình từ máy trạm' : 'Chưa có phiên chia sẻ màn hình'}</h3>
@@ -538,8 +651,8 @@ socket.onclose = (event) => {
                 {connectionState === 'error' && session && <button onClick={() => openViewerSocket(session)} className="mt-4 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400">Thử kết nối lại</button>}
               </div>
             )}
-            {isStreamJoined && lastFrameUrl && <div className="absolute left-4 top-4 flex items-center gap-2 rounded-full border border-emerald-400/20 bg-slate-950/80 px-3 py-1.5 text-[10px] font-bold tracking-wider text-emerald-300 backdrop-blur"><span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" /> LIVE</div>}
-            {lastFrameUrl && <div className="absolute bottom-3 right-3 rounded-lg border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">JPEG · {frameCount} frames</div>}
+            {isStreamJoined && hasFrame && <div className="absolute left-4 top-4 flex items-center gap-2 rounded-full border border-emerald-400/20 bg-slate-950/80 px-3 py-1.5 text-[10px] font-bold tracking-wider text-emerald-300 backdrop-blur"><span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" /> LIVE</div>}
+            {hasFrame && <div className="absolute bottom-3 right-3 rounded-lg border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">JPEG · {frameCount} frames</div>}
           </div>
 
           <div className={`flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3 ${isDark ? 'border-slate-800 bg-slate-900/60' : 'border-slate-200 bg-slate-50'}`}>

@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import pbl4.agent.capture.JavaRobotCapture;
 import pbl4.agent.capture.ScreenCaptureProcess;
 import pbl4.agent.capture.ScreenCaptureSettings;
+import pbl4.agent.client.LatestFrameSender;
 import pbl4.agent.client.ScreenStreamClient;
 import pbl4.agent.config.AgentConfig;
 import pbl4.agent.control.RemoteInputController;
@@ -77,6 +78,10 @@ public class ScreenSharingService {
     // chuyển cho script qua stdin (null nếu đang dùng Java Robot).
     private volatile ScreenCaptureProcess currentProcess;
 
+    // Bộ thu bằng Java Robot của phiên hiện tại (null nếu dùng script
+    // Python): được báo mỗi khi có thao tác điều khiển để thu nhanh hơn.
+    private volatile JavaRobotCapture currentJavaCapture;
+
     // Trạng thái chia sẻ màn hình
     private volatile boolean sharing = false;
 
@@ -96,6 +101,9 @@ public class ScreenSharingService {
 
         // JavaRobotCapture hoặc ScreenCaptureProcess
         volatile AutoCloseable capture;
+
+        // Gửi khung hình lên Server trên luồng riêng, chỉ giữ khung mới nhất
+        volatile LatestFrameSender sender;
 
         // Đã báo lỗi truyền tải (tránh tạo nhiều luồng dọn dẹp)
         final AtomicBoolean failureHandled = new AtomicBoolean(false);
@@ -196,6 +204,14 @@ public class ScreenSharingService {
 
             waitForJoin(joined);
 
+            // 1b. Luồng gửi khung hình: luồng thu chỉ việc bỏ khung vào hộp
+            // thư, không bao giờ phải chờ mạng
+            stream.sender = new LatestFrameSender(
+                    stream.client::sendBinary,
+                    error -> teardownAsync(
+                            stream,
+                            "không gửi được khung hình: " + describe(error)));
+
             // 2. Bắt đầu thu màn hình (Java Robot hoặc script Python)
             startCapture(stream, backend);
 
@@ -219,6 +235,7 @@ public class ScreenSharingService {
 
             // Dọn dẹp nếu có bước thất bại
             closeCapture(stream.capture);
+            closeSender(stream);
             closeInput();
 
             client.close();
@@ -302,6 +319,7 @@ public class ScreenSharingService {
         try {
             closeInput();
             closeCapture(stream.capture);
+            closeSender(stream);
 
         } finally {
 
@@ -352,15 +370,21 @@ public class ScreenSharingService {
      */
     private void forwardFrame(ActiveStream stream, byte[] frame) {
 
-        try {
-            stream.client.sendBinary(frame);
+        LatestFrameSender sender = stream.sender;
 
-        } catch (Exception e) {
+        if (sender != null) {
+            sender.submit(frame);
+        }
+    }
 
-            teardownAsync(
-                    stream,
-                    "không gửi được khung hình: " + describe(e)
-            );
+    private void closeSender(ActiveStream stream) {
+
+        LatestFrameSender sender = stream.sender;
+
+        stream.sender = null;
+
+        if (sender != null) {
+            sender.close();
         }
     }
 
@@ -616,6 +640,12 @@ public class ScreenSharingService {
             return;
         }
 
+        JavaRobotCapture capture = currentJavaCapture;
+
+        if (capture != null) {
+            capture.noteActivity();
+        }
+
         input.handle(
                 node.path("event").asText(""),
                 node.path("x").asDouble(0),
@@ -648,6 +678,7 @@ public class ScreenSharingService {
 
         currentInput = null;
         currentProcess = null;
+        currentJavaCapture = null;
 
         if (input != null) {
             input.close();
@@ -785,6 +816,7 @@ public class ScreenSharingService {
             );
 
             stream.capture = capture;
+            currentJavaCapture = capture;
 
             capture.start();
 

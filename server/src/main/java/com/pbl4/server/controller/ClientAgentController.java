@@ -1,11 +1,13 @@
 package com.pbl4.server.controller;
 
 import com.pbl4.server.dto.response.PageResponse;
+import com.pbl4.server.dto.response.SystemConfigResponse;
 import com.pbl4.server.enums.AgentStatus;
 import com.pbl4.server.model.ClientAgent;
 import com.pbl4.server.service.AgentCredentialService;
 import com.pbl4.server.service.AgentRegistrationService;
 import com.pbl4.server.service.ClientAgentService;
+import com.pbl4.server.service.SystemConfigService;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -22,15 +24,18 @@ public class ClientAgentController {
     private final ClientAgentService clientAgentService;
     private final AgentCredentialService agentCredentialService;
     private final AgentRegistrationService agentRegistrationService;
+    private final SystemConfigService systemConfigService;
 
     public ClientAgentController(
             ClientAgentService clientAgentService,
             AgentCredentialService agentCredentialService,
-            AgentRegistrationService agentRegistrationService) {
+            AgentRegistrationService agentRegistrationService,
+            SystemConfigService systemConfigService) {
 
         this.clientAgentService = clientAgentService;
         this.agentCredentialService = agentCredentialService;
         this.agentRegistrationService = agentRegistrationService;
+        this.systemConfigService = systemConfigService;
     }
 
     // ==========================================
@@ -309,7 +314,32 @@ public class ClientAgentController {
         ClientAgent agent =
                 clientAgentService.heartbeat(agentId.trim());
 
-        return ResponseEntity.ok(agent);
+        ResponseEntity.BodyBuilder response = ResponseEntity.ok();
+
+        /*
+         * Gửi kèm chu kỳ cấu hình trong header để Agent tự đổi theo.
+         * Lỗi khi đọc cấu hình không được làm hỏng heartbeat: khi đó
+         * Agent giữ nguyên chu kỳ hiện tại.
+         */
+        try {
+            SystemConfigResponse config =
+                    systemConfigService.getConfigCached();
+
+            response.header(
+                    "X-Collection-Interval-Seconds",
+                    String.valueOf(config.collectionIntervalSeconds())
+            );
+
+            response.header(
+                    "X-Heartbeat-Interval-Seconds",
+                    String.valueOf(config.heartbeatIntervalSeconds())
+            );
+
+        } catch (Exception ignored) {
+            // giữ chu kỳ hiện tại của Agent
+        }
+
+        return response.body(agent);
     }
 
     // ==========================================

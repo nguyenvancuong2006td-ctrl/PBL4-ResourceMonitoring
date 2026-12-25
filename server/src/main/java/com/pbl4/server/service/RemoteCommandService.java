@@ -541,6 +541,57 @@ public class RemoteCommandService {
     }
 
     /**
+     * Kiểm tra Agent được phép gửi danh sách tiến trình cho lệnh này:
+     * đúng Agent, lệnh thuộc Client của Agent, là LIST_PROCESSES và
+     * đang RUNNING.
+     */
+    // KHÔNG dùng readOnly: validateAgent -> validateCredential khóa dòng
+    // Credential (SELECT ... FOR UPDATE) và có thể cập nhật lastUsedAt.
+    // Trong transaction chỉ-đọc, MySQL từ chối các thao tác này nên endpoint
+    // trả HTTP 500 dù dữ liệu hoàn toàn hợp lệ.
+    @Transactional
+    public RemoteCommand getRunningListProcessesCommandForAgent(
+            String agentId,
+            String rawCredential,
+            Long commandId) {
+
+        ClientAgent agent = validateAgent(
+                agentId,
+                rawCredential);
+
+        RemoteCommand command = getCommandById(commandId);
+
+        validateCommandBelongsToAgent(command, agent);
+
+        if (command.getCommandType() != CommandType.LIST_PROCESSES) {
+            throw new IllegalStateException(
+                    "Lệnh không phải LIST_PROCESSES.");
+        }
+
+        if (command.getStatus() != CommandStatus.RUNNING) {
+            throw new IllegalStateException(
+                    "Chỉ lệnh RUNNING mới nhận được danh sách tiến trình.");
+        }
+
+        return command;
+    }
+
+    /**
+     * Xóa lệnh LIST_PROCESSES cũ hơn 1 giờ. Đây là lệnh nền do giao diện
+     * tạo mỗi lần làm mới danh sách tiến trình, không có giá trị lịch sử.
+     *
+     * Được gọi định kỳ bởi CommandTimeoutScheduler.
+     */
+    @Transactional
+    public long purgeOldProcessListCommands() {
+
+        return remoteCommandRepository
+                .deleteByCommandTypeAndCreatedAtBefore(
+                        CommandType.LIST_PROCESSES,
+                        LocalDateTime.now().minusHours(1));
+    }
+
+    /**
      * Agent gửi kết quả sau khi thực thi lệnh.
      */
     @Transactional

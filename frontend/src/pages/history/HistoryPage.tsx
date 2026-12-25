@@ -800,7 +800,7 @@ export default function HistoryPage() {
             <div>
               <h1 className="text-2xl sm:text-3xl font-black tracking-tight">Lịch sử giám sát</h1>
               <p className={`text-xs sm:text-sm mt-1 ${muted}`}>
-                Xem lại tải CPU, RAM, Disk, mạng và các sự cố đã xảy ra trên từng máy tính Linux
+                Xem lại tải CPU, RAM, Disk, mạng và các sự cố đã xảy ra trên từng máy tính 
                 {fetchedAt && ` · Cập nhật lúc ${fetchedAt.toLocaleTimeString('vi-VN')}`}
               </p>
             </div>
